@@ -18,6 +18,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/bluesky-social/indigo/atproto/identity"
@@ -60,6 +61,11 @@ func main() {
 						Name:    "from-checkpoint",
 						Aliases: []string{"f"},
 						Usage:   "Path to load checkpoint and resume computation",
+					},
+					&cli.Float64Flag{
+						Name:  "min-edge-weight",
+						Usage: "Minimum edge weight to keep (edges below this are pruned at load time)",
+						Value: 0,
 					},
 				},
 				Action: runClustering,
@@ -163,10 +169,10 @@ func main() {
 	}
 }
 
-func loadEdgesFromFile(simc *simclusters.SimClusters, fn string) error {
+func loadEdgesFromFile(simc *simclusters.SimClusters, fn string, minWeight float64) (loaded, pruned int, err error) {
 	fi, err := os.Open(fn)
 	if err != nil {
-		return err
+		return 0, 0, err
 	}
 	defer fi.Close()
 
@@ -179,30 +185,36 @@ func loadEdgesFromFile(simc *simclusters.SimClusters, fn string) error {
 			break
 		}
 		if err != nil {
-			return err
+			return 0, 0, err
 		}
 
 		from, err := strconv.Atoi(rec[1])
 		if err != nil {
-			return err
+			return 0, 0, err
 		}
 
 		to, err := strconv.Atoi(rec[2])
 		if err != nil {
-			return err
+			return 0, 0, err
 		}
 
 		weight := 1.0
 		if len(rec) > 3 {
 			weight, err = strconv.ParseFloat(rec[3], 64)
 			if err != nil {
-				return err
+				return 0, 0, err
 			}
 			if weight <= 0 || math.IsNaN(weight) || math.IsInf(weight, 0) {
-				return fmt.Errorf("invalid weight at line %d: %f (must be positive and finite)", i+1, weight)
+				return 0, 0, fmt.Errorf("invalid weight at line %d: %f (must be positive and finite)", i+1, weight)
 			}
 		}
 
+		if minWeight > 0 && weight < minWeight {
+			pruned++
+			continue
+		}
+
+		loaded++
 		edges = append(edges, simclusters.Edge{
 			From:   int64(from),
 			To:     int64(to),
@@ -212,11 +224,14 @@ func loadEdgesFromFile(simc *simclusters.SimClusters, fn string) error {
 
 	simc.IngestEdges(edges)
 
-	return nil
+	return loaded, pruned, nil
 }
 
 func runClustering(ctx context.Context, cmd *cli.Command) error {
 	cfg := simclusters.DefaultConfig()
+	minEdgeWeight := cmd.Float64("min-edge-weight")
+	cfg.MinEdgeWeight = minEdgeWeight
+
 	simc := simclusters.NewSimClusters(cfg)
 
 	checkpointPath := cmd.String("checkpoint")
@@ -234,6 +249,10 @@ func runClustering(ctx context.Context, cmd *cli.Command) error {
 		return simc.ComputeClustersFromCheckpoint(fromCheckpoint)
 	}
 
+	if minEdgeWeight > 0 {
+		slog.Info("Edge pruning enabled", "min_weight", minEdgeWeight)
+	}
+
 	// Load data files
 	files := cmd.Args().Slice()
 	if len(files) == 0 {
@@ -241,6 +260,7 @@ func runClustering(ctx context.Context, cmd *cli.Command) error {
 	}
 
 	bar := progressbar.Default(int64(len(files)))
+	var totalLoaded, totalPruned int64
 	var wg sync.WaitGroup
 	sema := make(chan struct{}, 40)
 	for _, fn := range files {
@@ -253,12 +273,23 @@ func runClustering(ctx context.Context, cmd *cli.Command) error {
 				bar.Add(1)
 			}()
 
-			if err := loadEdgesFromFile(simc, file); err != nil {
+			loaded, pruned, err := loadEdgesFromFile(simc, file, minEdgeWeight)
+			if err != nil {
 				slog.Error("failed to load edges", "file", file, "error", err)
+				return
 			}
+			atomic.AddInt64(&totalLoaded, int64(loaded))
+			atomic.AddInt64(&totalPruned, int64(pruned))
 		}(fn)
 	}
 	wg.Wait()
+
+	if minEdgeWeight > 0 {
+		slog.Info("Edge loading complete",
+			"loaded", totalLoaded,
+			"pruned", totalPruned,
+			"prune_rate", fmt.Sprintf("%.1f%%", 100*float64(totalPruned)/float64(totalLoaded+totalPruned)))
+	}
 
 	if err := simc.ComputeClusters(); err != nil {
 		return err

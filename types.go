@@ -41,6 +41,9 @@ type Config struct {
 	MaxIterations        int32   // Max iterations for clustering algorithm
 	ConvergenceThreshold float32 // Convergence threshold for stopping
 
+	// Edge filtering
+	MinEdgeWeight float64 // Minimum weight to keep an edge (0 = no pruning)
+
 	// Streaming settings
 	BatchSize            int32 // Number of edges to batch before processing
 	IncrementalThreshold int32 // Min edges before triggering incremental update
