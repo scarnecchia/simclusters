@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"math"
 	"net/http"
 	_ "net/http/pprof"
 	"os"
@@ -196,6 +197,9 @@ func loadEdgesFromFile(simc *simclusters.SimClusters, fn string) error {
 			weight, err = strconv.ParseFloat(rec[3], 64)
 			if err != nil {
 				return err
+			}
+			if weight <= 0 || math.IsNaN(weight) || math.IsInf(weight, 0) {
+				return fmt.Errorf("invalid weight at line %d: %f (must be positive and finite)", i+1, weight)
 			}
 		}
 
@@ -537,9 +541,9 @@ func runDebugUsers(ctx context.Context, cmd *cli.Command) error {
 		}
 		fmt.Printf("  ✓ In influencer list\n")
 
-		// Check follower count
+		// Check follower weight
 		if user := state.GraphIndex.Users[userID]; user != nil {
-			fmt.Printf("  Followers: %d\n", user.FollowerCount)
+			fmt.Printf("  FollowerWeight: %f\n", user.FollowerWeight)
 		}
 
 		// Check edge count at different thresholds

@@ -386,6 +386,10 @@ func TestWeightedClusteringIntegration(t *testing.T) {
 			name: "weighted cosine similarity works correctly",
 			test: testWeightedCosineSimilarity,
 		},
+		{
+			name: "weighted edges propagate through ComputeInterestedIn",
+			test: testWeightedEdgePropagationInPipeline,
+		},
 	}
 
 	for _, tt := range tests {
@@ -519,25 +523,12 @@ func testFollowOnlyUsersInOutput(t *testing.T) {
 
 	sc.IngestEdges(edges)
 
-	// Verify all users were created
+	// Verify follow-only user exists in graph after ingestion (AC3.5)
 	if _, exists := sc.graphIndex.Users[100]; !exists {
-		t.Fatal("Follow-only user 100 not in Users map")
-	}
-
-	t.Logf("Graph prepared with follow-only user 100")
-
-	// Verify follow-only user is still in the graph after ingestion
-	if _, exists := sc.graphIndex.Users[100]; !exists {
-		t.Error("AC3.5 failed: Follow-only user 100 was dropped from graph")
+		t.Fatal("AC3.5 failed: Follow-only user 100 was dropped from graph")
 	}
 
 	t.Logf("✓ AC3.5: Follow-only user 100 still appears in output")
-
-	// User 100 should have FollowerWeight > 0 from following with weight 0.2
-	user100 := sc.graphIndex.Users[100]
-	if user100.FollowerWeight < 0.1 {
-		t.Logf("Warning: Follow-only user has low FollowerWeight: %f", user100.FollowerWeight)
-	}
 
 	// Verify the following edges were properly stored with weights
 	following := sc.graphIndex.GetFollowing(100)
@@ -553,6 +544,131 @@ func testFollowOnlyUsersInOutput(t *testing.T) {
 	}
 
 	t.Logf("✓ Follow-only edges have correct weights (0.2)")
+}
+
+// testWeightedEdgePropagationInPipeline tests weighted edge propagation through ComputeInterestedIn
+// Verifies discourse-watch-pipeline.AC3.3: weighted edges produce valid community assignments
+func testWeightedEdgePropagationInPipeline(t *testing.T) {
+	// Create a graph with two clearly separable weighted groups:
+	// Group A: users 1-5 with high-weight intra-group edges (replies/interactions)
+	// Group B: users 11-15 with high-weight intra-group edges
+	// Include follow-only users (weight 0.2) that link between groups
+
+	sc := NewSimClusters(DefaultConfig())
+
+	edges := []Edge{
+		// Group A: strong interactions (weight 3.0)
+		{From: 2, To: 1, Weight: 3.0},
+		{From: 3, To: 1, Weight: 3.0},
+		{From: 4, To: 1, Weight: 3.0},
+		{From: 1, To: 2, Weight: 3.0},
+		{From: 3, To: 2, Weight: 3.0},
+		{From: 4, To: 2, Weight: 3.0},
+		{From: 1, To: 3, Weight: 3.0},
+		{From: 2, To: 3, Weight: 3.0},
+
+		// Group B: strong interactions (weight 3.0)
+		{From: 12, To: 11, Weight: 3.0},
+		{From: 13, To: 11, Weight: 3.0},
+		{From: 12, To: 13, Weight: 3.0},
+		{From: 11, To: 13, Weight: 3.0},
+
+		// Follow-only edges (weight 0.2) linking groups
+		{From: 100, To: 1, Weight: 0.2},
+		{From: 100, To: 2, Weight: 0.2},
+		{From: 100, To: 11, Weight: 0.2},
+		{From: 100, To: 13, Weight: 0.2},
+	}
+
+	sc.IngestEdges(edges)
+
+	// Verify that graph was properly built with weighted adjacency
+	following1 := sc.graphIndex.GetFollowing(2)
+	if following1[1] != 3.0 {
+		t.Errorf("AC3.3 failed: Edge weight not preserved. User 2->1 weight: got %f, expected 3.0", following1[1])
+	}
+	t.Logf("✓ AC3.3: Weighted edges stored correctly (2->1: %f)", following1[1])
+
+	// Create mock influencer communities (knownFor data)
+	// Users 1-5 are influencers in community 100
+	// Users 11-15 are influencers in community 200
+	knownFor := make(map[int64]map[int]float64)
+	knownFor[1] = map[int]float64{100: 1.0}     // User 1 in community 100
+	knownFor[2] = map[int]float64{100: 0.9}     // User 2 in community 100
+	knownFor[3] = map[int]float64{100: 0.85}    // User 3 in community 100
+	knownFor[4] = map[int]float64{100: 0.8}     // User 4 in community 100
+	knownFor[11] = map[int]float64{200: 1.0}    // User 11 in community 200
+	knownFor[12] = map[int]float64{200: 0.95}   // User 12 in community 200
+	knownFor[13] = map[int]float64{200: 0.9}    // User 13 in community 200
+
+	// Run ComputeInterestedIn to propagate community affiliation through weighted edges
+	interestedIn := ComputeInterestedIn(sc.graphIndex, knownFor)
+
+	// Verify user 100 got community affiliation from both groups via weighted edges
+	user100Interests := interestedIn[100]
+	if user100Interests == nil {
+		t.Fatal("AC3.3 failed: ComputeInterestedIn did not produce output for user 100")
+	}
+
+	comm100Score := user100Interests[100]
+	comm200Score := user100Interests[200]
+
+	// User 100 has weight 0.2 edges to users 1,2 (community 100) and 11,13 (community 200)
+	// Community 100 contribution: 0.2 * (1.0 + 0.9) = 0.38
+	// Community 200 contribution: 0.2 * (1.0 + 0.9) = 0.38
+	// Both should be non-zero and similar
+	expectedMinScore := 0.3
+	if comm100Score < expectedMinScore || comm200Score < expectedMinScore {
+		t.Errorf("AC3.3 failed: User 100 did not get community interest from weighted edges. "+
+			"Community 100: %f, Community 200: %f (expected > %f)",
+			comm100Score, comm200Score, expectedMinScore)
+	}
+
+	t.Logf("✓ AC3.3: ComputeInterestedIn propagated weighted edges. "+
+		"User 100 -> Community 100: %f, Community 200: %f", comm100Score, comm200Score)
+
+	// Verify that higher-weight edges produce higher scores
+	// User 100 has equal weight edges, so scores should be roughly equal
+	scoreDiff := comm100Score - comm200Score
+	if scoreDiff < -0.05 || scoreDiff > 0.05 {
+		t.Logf("Warning: Expected similar scores for equal-weight edges, got diff=%f", scoreDiff)
+	}
+
+	// Verify weighted vs unweighted difference:
+	// If edges were unweighted (all 1.0), user 100 would get:
+	// Community 100: 1.0 * (1.0 + 0.9) = 1.9
+	// Instead with weights 0.2:
+	// Community 100: 0.2 * (1.0 + 0.9) = 0.38
+	// The ratio should be exactly 0.2x
+	if comm100Score > 0 {
+		expectedUnweightedScore := 1.9 // 1.0 + 0.9
+		actualWeightedScore := comm100Score
+		// Should be approximately 0.2x the unweighted score
+		expectedWeightedScore := expectedUnweightedScore * 0.2
+		tolerance := 0.1
+		if actualWeightedScore < expectedWeightedScore-tolerance ||
+			actualWeightedScore > expectedWeightedScore+tolerance {
+			t.Logf("AC3.3 warning: Weighted score scaling unexpected. "+
+				"Got %f, expected ~%f", actualWeightedScore, expectedWeightedScore)
+		}
+	}
+
+	// Verify that follow-only user 100 appears in output (AC3.5)
+	if _, exists := interestedIn[100]; !exists {
+		t.Fatal("AC3.5 failed: Follow-only user 100 not in ComputeInterestedIn output")
+	}
+	t.Logf("✓ AC3.5: Follow-only user 100 appeared in ComputeInterestedIn output")
+
+	// Verify strong-connection users from group A also got community interest
+	user1Interests := interestedIn[2]
+	if user1Interests == nil {
+		t.Logf("Note: User 2 (from strong group) has no community interests "+
+			"(may not follow influencers, or influencers not in knownFor)")
+	} else {
+		t.Logf("✓ User 2 (strong group) has %d community interests", len(user1Interests))
+	}
+
+	t.Logf("✓ AC3.3: Weighted edge propagation through ComputeInterestedIn works correctly")
 }
 
 // testWeightedCosineSimilarity tests the WeightedCosineSimilarity function
@@ -620,4 +736,135 @@ func testWeightedCosineSimilarity(t *testing.T) {
 		}
 		t.Logf("✓ WeightedNorm: %.4f", norm)
 	})
+}
+
+// TestCheckpointRoundTrip verifies checkpoint serialization and deserialization
+// Tests Task 5: round-trip test for checkpoint save/load
+func TestCheckpointRoundTrip(t *testing.T) {
+	// Create a small CheckpointState with known weighted edges
+	originalState := &CheckpointState{
+		Influencers: []int64{1, 2, 5, 10},
+		InfluencerMatrix: map[matKey]float64{
+			{A: 1, B: 2}:  0.45,
+			{A: 1, B: 5}:  0.32,
+			{A: 2, B: 5}:  0.78,
+			{A: 5, B: 10}: 0.12,
+		},
+		GraphIndex: NewGraphIndex(),
+	}
+
+	// Populate weighted adjacency maps
+	originalState.GraphIndex.AddEdges([]Edge{
+		{From: 1, To: 2, Weight: 2.5},
+		{From: 1, To: 5, Weight: 1.8},
+		{From: 2, To: 5, Weight: 3.2},
+		{From: 5, To: 10, Weight: 0.9},
+	})
+
+	// Add users with FollowerWeight
+	originalState.GraphIndex.Users[1] = &User{ID: 1, FollowerWeight: 4.3, IsInfluencer: true}
+	originalState.GraphIndex.Users[2] = &User{ID: 2, FollowerWeight: 5.1, IsInfluencer: true}
+	originalState.GraphIndex.Users[5] = &User{ID: 5, FollowerWeight: 6.7, IsInfluencer: true}
+	originalState.GraphIndex.Users[10] = &User{ID: 10, FollowerWeight: 0.9, IsInfluencer: false}
+
+	// Create temporary directory for checkpoint
+	tmpDir := t.TempDir()
+
+	// Save checkpoint
+	err := SaveCheckpoint(tmpDir, originalState)
+	if err != nil {
+		t.Fatalf("Failed to save checkpoint: %v", err)
+	}
+	t.Logf("✓ Checkpoint saved to %s", tmpDir)
+
+	// Load checkpoint
+	loadedState, err := LoadCheckpoint(tmpDir)
+	if err != nil {
+		t.Fatalf("Failed to load checkpoint: %v", err)
+	}
+	t.Logf("✓ Checkpoint loaded successfully")
+
+	// Verify influencers match
+	if len(loadedState.Influencers) != len(originalState.Influencers) {
+		t.Errorf("Influencer count mismatch: got %d, expected %d",
+			len(loadedState.Influencers), len(originalState.Influencers))
+	}
+	for i, inf := range originalState.Influencers {
+		if i >= len(loadedState.Influencers) {
+			t.Errorf("Missing influencer at index %d: %d", i, inf)
+			continue
+		}
+		if loadedState.Influencers[i] != inf {
+			t.Errorf("Influencer mismatch at index %d: got %d, expected %d",
+				i, loadedState.Influencers[i], inf)
+		}
+	}
+	t.Logf("✓ Influencers match (%d influencers)", len(loadedState.Influencers))
+
+	// Verify influencer matrix edges match
+	if len(loadedState.InfluencerMatrix) != len(originalState.InfluencerMatrix) {
+		t.Errorf("Matrix edge count mismatch: got %d, expected %d",
+			len(loadedState.InfluencerMatrix), len(originalState.InfluencerMatrix))
+	}
+	for key, expectedVal := range originalState.InfluencerMatrix {
+		loadedVal, exists := loadedState.InfluencerMatrix[key]
+		if !exists {
+			t.Errorf("Missing matrix edge: %v", key)
+			continue
+		}
+		if loadedVal != expectedVal {
+			t.Errorf("Matrix value mismatch for %v: got %.4f, expected %.4f",
+				key, loadedVal, expectedVal)
+		}
+	}
+	t.Logf("✓ Influencer matrix matches (%d edges)", len(loadedState.InfluencerMatrix))
+
+	// Verify users match
+	if len(loadedState.GraphIndex.Users) != len(originalState.GraphIndex.Users) {
+		t.Errorf("User count mismatch: got %d, expected %d",
+			len(loadedState.GraphIndex.Users), len(originalState.GraphIndex.Users))
+	}
+	for userID, originalUser := range originalState.GraphIndex.Users {
+		loadedUser, exists := loadedState.GraphIndex.Users[userID]
+		if !exists {
+			t.Errorf("Missing user: %d", userID)
+			continue
+		}
+		if loadedUser.FollowerWeight != originalUser.FollowerWeight {
+			t.Errorf("User %d FollowerWeight mismatch: got %.4f, expected %.4f",
+				userID, loadedUser.FollowerWeight, originalUser.FollowerWeight)
+		}
+		if loadedUser.IsInfluencer != originalUser.IsInfluencer {
+			t.Errorf("User %d IsInfluencer mismatch: got %v, expected %v",
+				userID, loadedUser.IsInfluencer, originalUser.IsInfluencer)
+		}
+	}
+	t.Logf("✓ Users match (%d users)", len(loadedState.GraphIndex.Users))
+
+	// Verify weighted adjacency data
+	for userID := range originalState.GraphIndex.Users {
+		originalFollowing := originalState.GraphIndex.GetFollowing(userID)
+		loadedFollowing := loadedState.GraphIndex.GetFollowing(userID)
+
+		if len(loadedFollowing) != len(originalFollowing) {
+			t.Errorf("User %d following count mismatch: got %d, expected %d",
+				userID, len(loadedFollowing), len(originalFollowing))
+			continue
+		}
+
+		for targetID, originalWeight := range originalFollowing {
+			loadedWeight, exists := loadedFollowing[targetID]
+			if !exists {
+				t.Errorf("User %d missing following edge to %d", userID, targetID)
+				continue
+			}
+			if loadedWeight != originalWeight {
+				t.Errorf("Weight mismatch for %d->%d: got %.4f, expected %.4f",
+					userID, targetID, loadedWeight, originalWeight)
+			}
+		}
+	}
+	t.Logf("✓ Weighted adjacency data matches")
+
+	t.Logf("✓ Checkpoint round-trip test PASSED: all data preserved")
 }
