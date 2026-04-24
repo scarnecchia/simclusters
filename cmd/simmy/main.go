@@ -153,7 +153,6 @@ func main() {
 				},
 				Action: runClusterPosts,
 			},
-			buildDatasetCmd,
 		},
 	}
 
@@ -192,9 +191,18 @@ func loadEdgesFromFile(simc *simclusters.SimClusters, fn string) error {
 			return err
 		}
 
+		weight := 1.0
+		if len(rec) > 3 {
+			weight, err = strconv.ParseFloat(rec[3], 64)
+			if err != nil {
+				return err
+			}
+		}
+
 		edges = append(edges, simclusters.Edge{
-			From: int64(from),
-			To:   int64(to),
+			From:   int64(from),
+			To:     int64(to),
+			Weight: weight,
 		})
 	}
 
@@ -752,14 +760,6 @@ func runExportCSV(ctx context.Context, cmd *cli.Command) error {
 	return nil
 }
 
-// buildDatasetCmd is a placeholder for future dataset building functionality
-var buildDatasetCmd = &cli.Command{
-	Name:  "build-dataset",
-	Usage: "Build a dataset (not yet implemented)",
-	Action: func(ctx context.Context, cmd *cli.Command) error {
-		return fmt.Errorf("not yet implemented")
-	},
-}
 
 func runClusterPosts(ctx context.Context, cmd *cli.Command) error {
 	// Parse cluster ID from positional argument
