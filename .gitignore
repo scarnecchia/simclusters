@@ -14,3 +14,9 @@ simmy-linux-amd64
 
 # Test binaries, build files
 *.test
+
+# Data artifacts
+follows-ch.csv
+*.didmap.csv
+influencer_communities.json
+mapping.json
