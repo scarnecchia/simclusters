@@ -3,8 +3,6 @@ package simclusters
 import (
 	"sync"
 
-	"github.com/RoaringBitmap/roaring/v2/roaring64"
-	"github.com/schollz/progressbar/v3"
 	smap "github.com/zolstein/sync-map"
 )
 
@@ -12,14 +10,12 @@ import (
 type GraphIndex struct {
 	mu sync.RWMutex
 
-	// Forward index: follower -> list of users they follow
-	Following smap.Map[int64, *roaring64.Bitmap]
-	//Following    map[int64]*roaring64.Bitmap
+	// Forward index: follower -> weighted set of users they follow (userID -> weight)
+	Following      smap.Map[int64, map[int64]float64]
 	followingLocks []sync.Mutex
 
-	// Inverted index: followed (influencer) -> list of followers
-	//Followers    map[int64]*roaring64.Bitmap
-	Followers    smap.Map[int64, *roaring64.Bitmap]
+	// Inverted index: followed (influencer) -> weighted set of followers (userID -> weight)
+	Followers      smap.Map[int64, map[int64]float64]
 	followersLocks []sync.Mutex
 
 	// User metadata
@@ -43,71 +39,104 @@ func NewGraphIndex() *GraphIndex {
 
 // AddEdgesBatch adds multiple follow edges to the index in batch
 func (gi *GraphIndex) AddEdgesBatch(edges []Edge) {
-	following := make(map[int64]*roaring64.Bitmap)
-	followers := make(map[int64]*roaring64.Bitmap)
+	following := make(map[int64]map[int64]float64)
+	followers := make(map[int64]map[int64]float64)
 
 	// Add to forward index
 	for _, e := range edges {
 		fmap, ok := following[e.From]
 		if !ok {
-			fmap = roaring64.New()
+			fmap = make(map[int64]float64)
 			following[e.From] = fmap
 		}
-		fmap.Add(uint64(e.To))
+		// Take max weight if duplicate edges
+		if w, exists := fmap[e.To]; exists {
+			if e.Weight > w {
+				fmap[e.To] = e.Weight
+			}
+		} else {
+			fmap[e.To] = e.Weight
+		}
 	}
 
 	// Add to inverted index
 	for _, e := range edges {
 		fmap, ok := followers[e.To]
 		if !ok {
-			fmap = roaring64.New()
+			fmap = make(map[int64]float64)
 			followers[e.To] = fmap
 		}
-		fmap.Add(uint64(e.From))
+		// Take max weight if duplicate edges
+		if w, exists := fmap[e.From]; exists {
+			if e.Weight > w {
+				fmap[e.From] = e.Weight
+			}
+		} else {
+			fmap[e.From] = e.Weight
+		}
 	}
 
 	for k, v := range following {
 		fmap, ok := gi.Following.Load(k)
 		if !ok {
-			fmap = roaring64.New()
+			fmap = make(map[int64]float64)
 			gi.Following.Store(k, fmap)
 		}
 		gi.followingLocks[k%numLocks].Lock()
-		fmap.Or(v)
+		for id, weight := range v {
+			if existing, exists := fmap[id]; exists {
+				if weight > existing {
+					fmap[id] = weight
+				}
+			} else {
+				fmap[id] = weight
+			}
+		}
 		gi.followingLocks[k%numLocks].Unlock()
 	}
 
 	for k, v := range followers {
 		fmap, ok := gi.Followers.Load(k)
 		if !ok {
-			fmap = roaring64.New()
+			fmap = make(map[int64]float64)
 			gi.Followers.Store(k, fmap)
 		}
 		gi.followersLocks[k%numLocks].Lock()
-		fmap.Or(v)
+		for id, weight := range v {
+			if existing, exists := fmap[id]; exists {
+				if weight > existing {
+					fmap[id] = weight
+				}
+			} else {
+				fmap[id] = weight
+			}
+		}
 		gi.followersLocks[k%numLocks].Unlock()
 	}
 
 	gi.mu.Lock()
 	defer gi.mu.Unlock()
-	// Ensure users exist
+	// Ensure users exist and accumulate follower weights
 	for _, e := range edges {
 		if _, exists := gi.Users[e.From]; !exists {
 			gi.Users[e.From] = &User{
-				ID:            e.From,
-				FollowerCount: 0,
-				IsInfluencer:  false,
+				ID:             e.From,
+				FollowerCount:  0,
+				FollowerWeight: 0,
+				IsInfluencer:   false,
 			}
 		}
 
 		if touser, exists := gi.Users[e.To]; !exists {
 			gi.Users[e.To] = &User{
-				ID:            e.To,
-				FollowerCount: 1,
-				IsInfluencer:  false,
+				ID:             e.To,
+				FollowerCount:  1,
+				FollowerWeight: e.Weight,
+				IsInfluencer:   false,
 			}
 		} else {
 			touser.FollowerCount++
+			touser.FollowerWeight += e.Weight
 		}
 	}
 }
@@ -117,11 +146,17 @@ func (gi *GraphIndex) AddEdges(edges []Edge) {
 	for _, e := range edges {
 		fmap, ok := gi.Following.Load(e.From)
 		if !ok {
-			fmap = roaring64.New()
+			fmap = make(map[int64]float64)
 			gi.Following.Store(e.From, fmap)
 		}
 		gi.followingLocks[e.From%numLocks].Lock()
-		fmap.Add(uint64(e.To))
+		if w, exists := fmap[e.To]; exists {
+			if e.Weight > w {
+				fmap[e.To] = e.Weight
+			}
+		} else {
+			fmap[e.To] = e.Weight
+		}
 		gi.followingLocks[e.From%numLocks].Unlock()
 	}
 
@@ -129,94 +164,67 @@ func (gi *GraphIndex) AddEdges(edges []Edge) {
 	for _, e := range edges {
 		fmap, ok := gi.Followers.Load(e.To)
 		if !ok {
-			fmap = roaring64.New()
+			fmap = make(map[int64]float64)
 			gi.Followers.Store(e.To, fmap)
 		}
 		gi.followersLocks[e.To%numLocks].Lock()
-		fmap.Add(uint64(e.From))
+		if w, exists := fmap[e.From]; exists {
+			if e.Weight > w {
+				fmap[e.From] = e.Weight
+			}
+		} else {
+			fmap[e.From] = e.Weight
+		}
 		gi.followersLocks[e.To%numLocks].Unlock()
 	}
 
 	gi.mu.Lock()
 	defer gi.mu.Unlock()
-	// Ensure users exist
+	// Ensure users exist and accumulate follower weights
 	for _, e := range edges {
 		if _, exists := gi.Users[e.From]; !exists {
 			gi.Users[e.From] = &User{
-				ID:            e.From,
-				FollowerCount: 0,
-				IsInfluencer:  false,
+				ID:             e.From,
+				FollowerCount:  0,
+				FollowerWeight: 0,
+				IsInfluencer:   false,
 			}
 		}
 
 		if touser, exists := gi.Users[e.To]; !exists {
 			gi.Users[e.To] = &User{
-				ID:            e.To,
-				FollowerCount: 1,
-				IsInfluencer:  false,
+				ID:             e.To,
+				FollowerCount:  1,
+				FollowerWeight: e.Weight,
+				IsInfluencer:   false,
 			}
 		} else {
 			touser.FollowerCount++
+			touser.FollowerWeight += e.Weight
 		}
 	}
 }
 
-func (gi *GraphIndex) OptimizeIndex() {
-	bar := progressbar.Default(-1)
-
-	sema := make(chan struct{}, 100)
-	var wg sync.WaitGroup
-	gi.Following.Range(func(user int64, vals *roaring64.Bitmap) bool {
-		wg.Add(1)
-		sema <- struct{}{}
-		go func(bm *roaring64.Bitmap) {
-			defer func() {
-				bar.Add(1)
-				<-sema
-				wg.Done()
-			}()
-			bm.RunOptimize()
-		}(vals)
-		return true
-	})
-
-	gi.Followers.Range(func(user int64, vals *roaring64.Bitmap) bool {
-		wg.Add(1)
-		sema <- struct{}{}
-		go func(bm *roaring64.Bitmap) {
-			defer func() {
-				bar.Add(1)
-				<-sema
-				wg.Done()
-			}()
-			bm.RunOptimize()
-		}(vals)
-		return true
-	})
-
-	wg.Wait()
-}
-
-// GetFollowing returns the bitmap of users that a given user follows
-func (gi *GraphIndex) GetFollowing(userID int64) *roaring64.Bitmap {
+// GetFollowing returns the weighted map of users that a given user follows
+func (gi *GraphIndex) GetFollowing(userID int64) map[int64]float64 {
 	gi.mu.RLock()
 	defer gi.mu.RUnlock()
 
 	if following, exists := gi.Following.Load(userID); exists {
 		return following
 	}
-	return roaring64.New()
+	return make(map[int64]float64)
 }
 
-// GetFollowers returns the bitmap of followers for a given user
-func (gi *GraphIndex) GetFollowers(userID int64) *roaring64.Bitmap {
+// GetFollowers returns the weighted map of followers for a given user
+func (gi *GraphIndex) GetFollowers(userID int64) map[int64]float64 {
 	gi.mu.RLock()
 	defer gi.mu.RUnlock()
 
 	if followers, exists := gi.Followers.Load(userID); exists {
 		return followers
 	}
-	return roaring64.New()
+	return make(map[int64]float64)
 }
 
 // GetUser returns user metadata
@@ -264,7 +272,7 @@ func (gi *GraphIndex) GetFollowingCount(userID int64) int {
 	defer gi.mu.RUnlock()
 
 	if following, exists := gi.Following.Load(userID); exists {
-		return int(following.GetCardinality())
+		return len(following)
 	}
 	return 0
 }

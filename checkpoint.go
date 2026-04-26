@@ -2,6 +2,7 @@ package simclusters
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
@@ -16,16 +17,17 @@ import (
 	"golang.org/x/sync/errgroup"
 )
 
-const checkpointVersion = 1
+const checkpointVersion = 3
 
 // Progress logging frequency
 const progressFreq = 10000
 
 // CheckpointState represents the state to be saved/loaded
 type CheckpointState struct {
-	Influencers      []int64
-	InfluencerMatrix map[matKey]float64
-	GraphIndex       *GraphIndex
+	Influencers          []int64
+	InfluencerMatrix     map[matKey]float64
+	GraphIndex           *GraphIndex
+	CommunityAssignments ZMatrix
 }
 
 // CheckpointMetadata stores metadata about the checkpoint
@@ -37,6 +39,7 @@ type CheckpointMetadata struct {
 	NumMatrixEdges int   `json:"num_matrix_edges"`
 	NumFollowing   int   `json:"num_following"`
 	NumFollowers   int   `json:"num_followers"`
+	NumZEntries    int   `json:"num_z_entries"`
 }
 
 // matKeyJSON is used for JSON serialization of matKey
@@ -58,17 +61,20 @@ func SaveCheckpoint(dirPath string, state *CheckpointState) error {
 
 	// Count following/followers for metadata
 	numFollowing := 0
-	state.GraphIndex.Following.Range(func(_ int64, _ *roaring64.Bitmap) bool {
+	state.GraphIndex.Following.Range(func(_ int64, _ map[int64]float64) bool {
 		numFollowing++
 		return true
 	})
 	numFollowers := 0
-	state.GraphIndex.Followers.Range(func(_ int64, _ *roaring64.Bitmap) bool {
+	state.GraphIndex.Followers.Range(func(_ int64, _ map[int64]float64) bool {
 		numFollowers++
 		return true
 	})
 
 	var errgrp errgroup.Group
+
+	// Count Z matrix entries
+	numZEntries := len(state.CommunityAssignments)
 
 	// Save metadata
 	metadata := CheckpointMetadata{
@@ -79,6 +85,7 @@ func SaveCheckpoint(dirPath string, state *CheckpointState) error {
 		NumMatrixEdges: len(state.InfluencerMatrix),
 		NumFollowing:   numFollowing,
 		NumFollowers:   numFollowers,
+		NumZEntries:    numZEntries,
 	}
 
 	errgrp.Go(func() error {
@@ -118,7 +125,7 @@ func SaveCheckpoint(dirPath string, state *CheckpointState) error {
 	// Save following (binary format)
 	errgrp.Go(func() error {
 		slog.Info("Saving following relationships", "count", numFollowing)
-		if err := saveBitmapMap(filepath.Join(dirPath, "following.bin"), &state.GraphIndex.Following); err != nil {
+		if err := saveWeightMap(filepath.Join(dirPath, "following.bin"), &state.GraphIndex.Following); err != nil {
 			return fmt.Errorf("failed to save following: %w", err)
 		}
 		return nil
@@ -127,11 +134,22 @@ func SaveCheckpoint(dirPath string, state *CheckpointState) error {
 	// Save followers (binary format)
 	errgrp.Go(func() error {
 		slog.Info("Saving follower relationships", "count", numFollowers)
-		if err := saveBitmapMap(filepath.Join(dirPath, "followers.bin"), &state.GraphIndex.Followers); err != nil {
+		if err := saveWeightMap(filepath.Join(dirPath, "followers.bin"), &state.GraphIndex.Followers); err != nil {
 			return fmt.Errorf("failed to save followers: %w", err)
 		}
 		return nil
 	})
+
+	// Save community assignments (if present)
+	if state.CommunityAssignments != nil {
+		errgrp.Go(func() error {
+			slog.Info("Saving community assignments", "count", numZEntries)
+			if err := saveCommunities(filepath.Join(dirPath, "communities.bin"), state.CommunityAssignments); err != nil {
+				return fmt.Errorf("failed to save communities: %w", err)
+			}
+			return nil
+		})
+	}
 
 	if err := errgrp.Wait(); err != nil {
 		return err
@@ -161,8 +179,8 @@ func LoadCheckpoint(dirPath string) (*CheckpointState, error) {
 	if err := loadJSON(filepath.Join(dirPath, "metadata.json"), &metadata); err != nil {
 		return nil, fmt.Errorf("failed to load metadata: %w", err)
 	}
-	if metadata.Version != checkpointVersion {
-		return nil, fmt.Errorf("checkpoint version mismatch: expected %d, got %d", checkpointVersion, metadata.Version)
+	if metadata.Version != 3 && metadata.Version != 2 {
+		return nil, fmt.Errorf("checkpoint version mismatch: expected 2 or 3, got %d", metadata.Version)
 	}
 
 	slog.Info("Checkpoint metadata loaded",
@@ -216,7 +234,7 @@ func LoadCheckpoint(dirPath string) (*CheckpointState, error) {
 	// Load following relationships
 	errgrp.Go(func() error {
 		slog.Info("Loading following relationships...")
-		if err := loadBitmapMap(filepath.Join(dirPath, "following.bin"), &state.GraphIndex.Following); err != nil {
+		if err := loadWeightMap(filepath.Join(dirPath, "following.bin"), &state.GraphIndex.Following); err != nil {
 			return fmt.Errorf("failed to load following: %w", err)
 		}
 		return nil
@@ -225,11 +243,33 @@ func LoadCheckpoint(dirPath string) (*CheckpointState, error) {
 	// Load follower relationships
 	errgrp.Go(func() error {
 		slog.Info("Loading follower relationships...")
-		if err := loadBitmapMap(filepath.Join(dirPath, "followers.bin"), &state.GraphIndex.Followers); err != nil {
+		if err := loadWeightMap(filepath.Join(dirPath, "followers.bin"), &state.GraphIndex.Followers); err != nil {
 			return fmt.Errorf("failed to load followers: %w", err)
 		}
 		return nil
 	})
+
+	// Load community assignments (v3 only)
+	if metadata.Version >= 3 {
+		commPath := filepath.Join(dirPath, "communities.bin")
+		if _, err := os.Stat(commPath); err == nil {
+			errgrp.Go(func() error {
+				slog.Info("Loading community assignments...")
+				z, err := loadCommunities(commPath)
+				if err != nil {
+					return fmt.Errorf("failed to load communities: %w", err)
+				}
+				state.CommunityAssignments = z
+				return nil
+			})
+		} else if os.IsNotExist(err) {
+			slog.Debug("No community assignments file found (v3 checkpoint without Z)")
+		} else {
+			return nil, fmt.Errorf("failed to stat communities.bin: %w", err)
+		}
+	} else {
+		slog.Warn("Checkpoint v2 detected: no community assignments available (will cold-start Z)")
+	}
 
 	if err := errgrp.Wait(); err != nil {
 		return nil, err
@@ -280,10 +320,10 @@ func loadJSON(path string, data interface{}) error {
 	return decoder.Decode(data)
 }
 
-// saveBitmapMap saves a sync map of bitmaps in binary format
-// Format: [userID: int64][length: int64][bitmap bytes] repeated
-func saveBitmapMap(path string, bitmapMap interface {
-	Range(func(int64, *roaring64.Bitmap) bool)
+// saveWeightMap saves a sync map of weighted adjacency maps in binary format
+// Format: [userID: int64][numEntries: int64][(targetID: int64, weight: float64) ...] repeated
+func saveWeightMap(path string, weightMap interface {
+	Range(func(int64, map[int64]float64) bool)
 }) error {
 	f, err := os.Create(path)
 	if err != nil {
@@ -297,36 +337,35 @@ func saveBitmapMap(path string, bitmapMap interface {
 
 	var saveErr error
 	count := 0
-	bitmapMap.Range(func(userID int64, bitmap *roaring64.Bitmap) bool {
-		// Serialize bitmap
-		bitmapBytes, err := bitmap.ToBytes()
-		if err != nil {
-			saveErr = fmt.Errorf("failed to serialize bitmap for user %d: %w", userID, err)
-			return false
-		}
-
+	weightMap.Range(func(userID int64, weights map[int64]float64) bool {
 		// Write userID (int64)
 		if err := binary.Write(w, binary.LittleEndian, userID); err != nil {
 			saveErr = fmt.Errorf("failed to write userID: %w", err)
 			return false
 		}
 
-		// Write length (int64)
-		length := int64(len(bitmapBytes))
-		if err := binary.Write(w, binary.LittleEndian, length); err != nil {
-			saveErr = fmt.Errorf("failed to write bitmap length: %w", err)
+		// Write numEntries (int64)
+		numEntries := int64(len(weights))
+		if err := binary.Write(w, binary.LittleEndian, numEntries); err != nil {
+			saveErr = fmt.Errorf("failed to write numEntries: %w", err)
 			return false
 		}
 
-		// Write bitmap bytes
-		if _, err := w.Write(bitmapBytes); err != nil {
-			saveErr = fmt.Errorf("failed to write bitmap data: %w", err)
-			return false
+		// Write each (targetID, weight) pair
+		for targetID, weight := range weights {
+			if err := binary.Write(w, binary.LittleEndian, targetID); err != nil {
+				saveErr = fmt.Errorf("failed to write targetID: %w", err)
+				return false
+			}
+			if err := binary.Write(w, binary.LittleEndian, weight); err != nil {
+				saveErr = fmt.Errorf("failed to write weight: %w", err)
+				return false
+			}
 		}
 
 		count++
 		if count%progressFreq == 0 {
-			slog.Debug("Bitmap save progress", "saved", count)
+			slog.Debug("Weight map save progress", "saved", count)
 		}
 		return true
 	})
@@ -336,16 +375,16 @@ func saveBitmapMap(path string, bitmapMap interface {
 	}
 
 	if err := w.Flush(); err != nil {
-		return fmt.Errorf("failed to flush bitmap data: %w", err)
+		return fmt.Errorf("failed to flush weight map data: %w", err)
 	}
 
-	slog.Info("Bitmap map saved", "count", count, "file", filepath.Base(path))
+	slog.Info("Weight map saved", "count", count, "file", filepath.Base(path))
 	return nil
 }
 
-// loadBitmapMap loads a sync map of bitmaps from binary format
-func loadBitmapMap(path string, bitmapMap interface {
-	Store(int64, *roaring64.Bitmap)
+// loadWeightMap loads a sync map of weighted adjacency maps from binary format
+func loadWeightMap(path string, weightMap interface {
+	Store(int64, map[int64]float64)
 }) error {
 	f, err := os.Open(path)
 	if err != nil {
@@ -367,38 +406,42 @@ func loadBitmapMap(path string, bitmapMap interface {
 			return fmt.Errorf("failed to read userID: %w", err)
 		}
 
-		// Read length (int64)
-		var length int64
-		if err := binary.Read(r, binary.LittleEndian, &length); err != nil {
-			return fmt.Errorf("failed to read bitmap length: %w", err)
+		// Read numEntries (int64)
+		var numEntries int64
+		if err := binary.Read(r, binary.LittleEndian, &numEntries); err != nil {
+			return fmt.Errorf("failed to read numEntries: %w", err)
 		}
 
-		// Validate length
-		if length < 0 || length > 100*1024*1024 { // Max 100MB per bitmap
-			return fmt.Errorf("invalid bitmap length %d for user %d", length, userID)
+		// Validate numEntries
+		if numEntries < 0 || numEntries > 10000000 { // Max 10M entries per user
+			return fmt.Errorf("invalid numEntries %d for user %d", numEntries, userID)
 		}
 
-		// Read bitmap bytes - use io.ReadFull to ensure we read exactly length bytes
-		bitmapBytes := make([]byte, length)
-		if _, err := io.ReadFull(r, bitmapBytes); err != nil {
-			return fmt.Errorf("failed to read bitmap data for user %d: %w", userID, err)
+		// Read (targetID, weight) pairs
+		weights := make(map[int64]float64, numEntries)
+		for i := int64(0); i < numEntries; i++ {
+			var targetID int64
+			var weight float64
+
+			if err := binary.Read(r, binary.LittleEndian, &targetID); err != nil {
+				return fmt.Errorf("failed to read targetID: %w", err)
+			}
+			if err := binary.Read(r, binary.LittleEndian, &weight); err != nil {
+				return fmt.Errorf("failed to read weight: %w", err)
+			}
+
+			weights[targetID] = weight
 		}
 
-		// Deserialize bitmap
-		bitmap := roaring64.New()
-		if err := bitmap.UnmarshalBinary(bitmapBytes); err != nil {
-			return fmt.Errorf("failed to deserialize bitmap for user %d: %w", userID, err)
-		}
-
-		bitmapMap.Store(userID, bitmap)
+		weightMap.Store(userID, weights)
 
 		count++
 		if count%progressFreq == 0 {
-			slog.Debug("Bitmap load progress", "loaded", count)
+			slog.Debug("Weight map load progress", "loaded", count)
 		}
 	}
 
-	slog.Info("Bitmap map loaded", "count", count, "file", filepath.Base(path))
+	slog.Info("Weight map loaded", "count", count, "file", filepath.Base(path))
 	return nil
 }
 
@@ -559,7 +602,7 @@ func loadMatrixBin(path string) (map[matKey]float64, error) {
 }
 
 // saveUsers saves user metadata in binary format
-// Format: [count: int64][id: int64][followerCount: int32][isInfluencer: byte]...
+// Format: [count: int64][id: int64][followerWeight: float64][isInfluencer: byte]...
 func saveUsers(path string, users map[int64]*User) error {
 	f, err := os.Create(path)
 	if err != nil {
@@ -582,8 +625,8 @@ func saveUsers(path string, users map[int64]*User) error {
 		if err := binary.Write(w, binary.LittleEndian, id); err != nil {
 			return fmt.Errorf("failed to write user ID: %w", err)
 		}
-		if err := binary.Write(w, binary.LittleEndian, user.FollowerCount); err != nil {
-			return fmt.Errorf("failed to write follower count: %w", err)
+		if err := binary.Write(w, binary.LittleEndian, user.FollowerWeight); err != nil {
+			return fmt.Errorf("failed to write follower weight: %w", err)
 		}
 		var isInfluencer byte
 		if user.IsInfluencer {
@@ -621,23 +664,23 @@ func loadUsersBin(path string) (map[int64]*User, error) {
 	users := make(map[int64]*User, count)
 	for i := int64(0); i < count; i++ {
 		var id int64
-		var followerCount int32
+		var followerWeight float64
 		var isInfluencer byte
 
 		if err := binary.Read(r, binary.LittleEndian, &id); err != nil {
 			return nil, fmt.Errorf("failed to read user ID: %w", err)
 		}
-		if err := binary.Read(r, binary.LittleEndian, &followerCount); err != nil {
-			return nil, fmt.Errorf("failed to read follower count: %w", err)
+		if err := binary.Read(r, binary.LittleEndian, &followerWeight); err != nil {
+			return nil, fmt.Errorf("failed to read follower weight: %w", err)
 		}
 		if err := binary.Read(r, binary.LittleEndian, &isInfluencer); err != nil {
 			return nil, fmt.Errorf("failed to read isInfluencer: %w", err)
 		}
 
 		users[id] = &User{
-			ID:            id,
-			FollowerCount: followerCount,
-			IsInfluencer:  isInfluencer == 1,
+			ID:             id,
+			FollowerWeight: followerWeight,
+			IsInfluencer:   isInfluencer == 1,
 		}
 
 		if (i+1)%int64(progressFreq) == 0 {
@@ -646,4 +689,116 @@ func loadUsersBin(path string) (map[int64]*User, error) {
 	}
 
 	return users, nil
+}
+
+// saveCommunities saves community assignments (Z matrix) in binary format
+// Format: [numEntries: int64][nodeID: int64][bitmapSizeBytes: int64][roaring bitmap bytes...]...
+func saveCommunities(path string, z ZMatrix) error {
+	f, err := os.Create(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+
+	w := bufio.NewWriterSize(f, 256*1024)
+	defer w.Flush()
+
+	// Write number of entries
+	numEntries := int64(len(z))
+	if err := binary.Write(w, binary.LittleEndian, numEntries); err != nil {
+		return fmt.Errorf("failed to write numEntries: %w", err)
+	}
+
+	// Write each node and its bitmap
+	i := 0
+	for nodeID, bitmap := range z {
+		if err := binary.Write(w, binary.LittleEndian, nodeID); err != nil {
+			return fmt.Errorf("failed to write nodeID: %w", err)
+		}
+
+		// Get bitmap bytes
+		bitmapBuf := &bytes.Buffer{}
+		if _, err := bitmap.WriteTo(bitmapBuf); err != nil {
+			return fmt.Errorf("failed to write bitmap for node %d: %w", nodeID, err)
+		}
+		bitmapBytes := bitmapBuf.Bytes()
+
+		// Write bitmap size
+		bitmapSize := int64(len(bitmapBytes))
+		if err := binary.Write(w, binary.LittleEndian, bitmapSize); err != nil {
+			return fmt.Errorf("failed to write bitmapSize: %w", err)
+		}
+
+		// Write bitmap bytes
+		if _, err := w.Write(bitmapBytes); err != nil {
+			return fmt.Errorf("failed to write bitmap bytes: %w", err)
+		}
+
+		i++
+		if i%progressFreq == 0 {
+			slog.Debug("Community save progress", "saved", i, "total", len(z))
+		}
+	}
+
+	return w.Flush()
+}
+
+// loadCommunities loads community assignments (Z matrix) from binary format
+func loadCommunities(path string) (ZMatrix, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+
+	r := bufio.NewReaderSize(f, 256*1024)
+
+	// Read number of entries
+	var numEntries int64
+	if err := binary.Read(r, binary.LittleEndian, &numEntries); err != nil {
+		return nil, fmt.Errorf("failed to read numEntries: %w", err)
+	}
+
+	// Validate numEntries (defense-in-depth against corrupt files)
+	if numEntries < 0 || numEntries > 10000000 { // Max 10M entries
+		return nil, fmt.Errorf("invalid numEntries %d", numEntries)
+	}
+
+	// Create Z matrix
+	z := make(ZMatrix, numEntries)
+
+	// Read each node and its bitmap
+	for i := int64(0); i < numEntries; i++ {
+		var nodeID int64
+		if err := binary.Read(r, binary.LittleEndian, &nodeID); err != nil {
+			return nil, fmt.Errorf("failed to read nodeID: %w", err)
+		}
+
+		// Read bitmap size
+		var bitmapSize int64
+		if err := binary.Read(r, binary.LittleEndian, &bitmapSize); err != nil {
+			return nil, fmt.Errorf("failed to read bitmapSize: %w", err)
+		}
+
+		// Validate bitmap size
+		if bitmapSize < 0 || bitmapSize > 100*1024*1024 { // Max 100MB per bitmap
+			return nil, fmt.Errorf("invalid bitmapSize %d for node %d", bitmapSize, nodeID)
+		}
+
+		// Read bitmap bytes
+		limitReader := io.LimitReader(r, bitmapSize)
+		bitmap := roaring64.New()
+		if _, err := bitmap.ReadFrom(limitReader); err != nil {
+			return nil, fmt.Errorf("failed to read bitmap for node %d: %w", nodeID, err)
+		}
+
+		z[nodeID] = bitmap
+
+		if (i+1)%int64(progressFreq) == 0 {
+			slog.Debug("Community load progress", "loaded", i+1, "total", numEntries)
+		}
+	}
+
+	slog.Info("Community assignments loaded", "count", len(z))
+	return z, nil
 }

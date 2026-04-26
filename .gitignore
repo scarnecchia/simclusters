@@ -1,0 +1,22 @@
+# Compiled binaries
+simmy
+simmy-linux-amd64
+
+# Go build artifacts
+*.o
+*.a
+*.so
+.DS_Store
+*.exe
+*.exe~
+*.dll
+*.dylib
+
+# Test binaries, build files
+*.test
+
+# Data artifacts
+follows-ch.csv
+*.didmap.csv
+influencer_communities.json
+mapping.json

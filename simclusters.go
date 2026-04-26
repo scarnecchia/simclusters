@@ -10,7 +10,6 @@ import (
 	"runtime"
 	"slices"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/RoaringBitmap/roaring/v2/roaring64"
@@ -30,6 +29,8 @@ type SimClusters struct {
 
 	// CheckpointPath is the optional path to save/load checkpoints
 	CheckpointPath string
+
+	communityAssignments ZMatrix
 }
 
 // NewSimClusters creates a new SimClusters instance
@@ -122,7 +123,7 @@ func (sc *SimClusters) ComputeClusters() error {
 
 	// Twitter SimClusters parameters (from KDD 2020 paper)
 
-	influencerCommunities := ConcurrentMHSearchOverlapping(
+	influencerCommunities, finalZ := ConcurrentMHSearchOverlapping(
 		g,
 		15_000,                 // numCommunities
 		200_000,                // iters per loop
@@ -131,6 +132,7 @@ func (sc *SimClusters) ComputeClusters() error {
 		maxCommPerNode,         // max communities per node
 		epsilon,                // random exploration rate
 		maxNeighborCommunities, // cap on neighborhood
+		nil,                    // cold-start: no warm Z
 	)
 
 	// Count unique communities that have at least one member
@@ -144,6 +146,8 @@ func (sc *SimClusters) ComputeClusters() error {
 	slog.Info("Community detection complete",
 		"influencers_assigned", len(influencerCommunities),
 		"unique_communities", len(uniqueCommunities))
+
+	sc.savePostMHCheckpoint(finalZ)
 
 	return sc.saveClusteringResults(influencerCommunities)
 }
@@ -167,6 +171,11 @@ func (sc *SimClusters) ComputeClustersFromCheckpoint(checkpointPath string) erro
 
 	slog.Info("Checkpoint loaded", "influencers", len(influencers), "matrix_edges", len(sc.influencerMatrix))
 
+	// Checkpoint may contain previous community assignments (not used in cold-start mode)
+	if len(state.CommunityAssignments) > 0 {
+		slog.Info("Checkpoint contains community assignments (not used in cold-start mode)", "entries", len(state.CommunityAssignments))
+	}
+
 	// Continue with clustering from the checkpoint
 	for k, v := range sc.influencerMatrix {
 		if v < 0.2 {
@@ -176,7 +185,7 @@ func (sc *SimClusters) ComputeClustersFromCheckpoint(checkpointPath string) erro
 
 	g := NewGraph(sc.influencerMatrix)
 
-	influencerCommunities := ConcurrentMHSearchOverlapping(
+	influencerCommunities, finalZ := ConcurrentMHSearchOverlapping(
 		g,
 		15_000,                 // numCommunities
 		200_000,                // iters per loop
@@ -185,6 +194,7 @@ func (sc *SimClusters) ComputeClustersFromCheckpoint(checkpointPath string) erro
 		maxCommPerNode,         // max communities per node
 		epsilon,                // random exploration rate
 		maxNeighborCommunities, // cap on neighborhood
+		nil,                    // cold-start for legacy resume path
 	)
 
 	// Count unique communities that have at least one member
@@ -199,7 +209,102 @@ func (sc *SimClusters) ComputeClustersFromCheckpoint(checkpointPath string) erro
 		"influencers_assigned", len(influencerCommunities),
 		"unique_communities", len(uniqueCommunities))
 
+	sc.savePostMHCheckpoint(finalZ)
+
 	return sc.saveClusteringResults(influencerCommunities)
+}
+
+// ComputeClustersWarmStart orchestrates the warm-start flow:
+// loads old checkpoint, uses fresh graph (already loaded), delta-screens,
+// and runs MH with warm Z.
+func (sc *SimClusters) ComputeClustersWarmStart(checkpointPath string, deltaThreshold float64, coldStart bool) error {
+	slog.Info("Loading checkpoint for warm-start...", "path", checkpointPath)
+
+	oldState, err := LoadCheckpoint(checkpointPath)
+	if err != nil {
+		return fmt.Errorf("failed to load checkpoint: %w", err)
+	}
+
+	sc.mu.Lock()
+	defer sc.mu.Unlock()
+
+	// Capture old graph before overwriting
+	oldGraph := oldState.GraphIndex
+
+	slog.Info("Identifying influencers from new graph...")
+	influencers := sc.identifyInfluencers()
+
+	slog.Info("Building influencer matrix from new graph...", "count", len(influencers))
+	matrix := sc.initializeInfluencerEdges(influencers, 0.1)
+	sc.influencerMatrix = matrix
+
+	// Save checkpoint after building influencer matrix
+	if sc.CheckpointPath != "" {
+		slog.Info("Saving checkpoint after initializeInfluencerEdges...")
+		if err := sc.SaveCheckpoint(); err != nil {
+			return fmt.Errorf("checkpoint save failed: %w", err)
+		}
+	}
+
+	// Determine warm Z via delta-screening
+	var warmZ ZMatrix
+	if !coldStart && oldState.CommunityAssignments != nil {
+		newInfluencers := make(map[int64]bool, len(influencers))
+		for _, id := range influencers {
+			newInfluencers[id] = true
+		}
+		screenedZ, stats := DeltaScreen(oldGraph, sc.graphIndex, oldState.CommunityAssignments, newInfluencers, 15_000, deltaThreshold)
+		slog.Info("Delta-screening results", "retained", stats.Retained, "reset", stats.Reset, "removed", stats.Removed, "added", stats.Added)
+		warmZ = WarmZOrNil(screenedZ)
+	} else {
+		if coldStart {
+			slog.Info("Cold-start forced via --cold-start flag")
+		} else {
+			slog.Warn("No community assignments in checkpoint (v2 checkpoint); cold-starting Z")
+		}
+	}
+
+	// Build graph and run MH
+	g := NewGraph(sc.influencerMatrix)
+
+	influencerCommunities, finalZ := ConcurrentMHSearchOverlapping(
+		g,
+		15_000,                 // numCommunities
+		200_000,                // iters per loop
+		25,                     // total loops
+		alpha,                  // alpha parameter
+		maxCommPerNode,         // max communities per node
+		epsilon,                // random exploration rate
+		maxNeighborCommunities, // cap on neighborhood
+		warmZ,
+	)
+
+	// Count unique communities that have at least one member
+	uniqueCommunities := make(map[int]bool)
+	for _, comms := range influencerCommunities {
+		for comm := range comms {
+			uniqueCommunities[comm] = true
+		}
+	}
+
+	slog.Info("Community detection complete",
+		"influencers_assigned", len(influencerCommunities),
+		"unique_communities", len(uniqueCommunities))
+
+	sc.savePostMHCheckpoint(finalZ)
+
+	return sc.saveClusteringResults(influencerCommunities)
+}
+
+// savePostMHCheckpoint stores the final Z matrix and saves checkpoint
+func (sc *SimClusters) savePostMHCheckpoint(finalZ ZMatrix) {
+	sc.communityAssignments = finalZ
+	if sc.CheckpointPath != "" {
+		slog.Info("Saving post-MH checkpoint with community assignments...")
+		if err := sc.SaveCheckpoint(); err != nil {
+			slog.Error("Failed to save post-MH checkpoint", "error", err)
+		}
+	}
 }
 
 // SaveCheckpoint saves the current state to disk
@@ -215,37 +320,38 @@ func (sc *SimClusters) SaveCheckpoint() error {
 	}
 
 	state := &CheckpointState{
-		Influencers:      influencers,
-		InfluencerMatrix: sc.influencerMatrix,
-		GraphIndex:       sc.graphIndex,
+		Influencers:          influencers,
+		InfluencerMatrix:     sc.influencerMatrix,
+		GraphIndex:           sc.graphIndex,
+		CommunityAssignments: sc.communityAssignments,
 	}
 
 	return SaveCheckpoint(sc.CheckpointPath, state)
 }
 
-// identifyInfluencers finds users with follower count above threshold
+// identifyInfluencers finds users with follower weight above threshold
 func (sc *SimClusters) identifyInfluencers() []int64 {
 	influencers := make([]int64, 0)
 
-	var folcounts []int
+	var weights []float64
 	for _, user := range sc.graphIndex.Users {
-		folcounts = append(folcounts, int(user.FollowerCount))
+		weights = append(weights, user.FollowerWeight)
 	}
 
-	slices.Sort(folcounts)
+	slices.Sort(weights)
 
-	topTenPerc := folcounts[(len(folcounts)*9)/10]
-	ninetyNinePerc := folcounts[(len(folcounts)*99)/100]
+	topTenPerc := weights[(len(weights)*9)/10]
+	ninetyNinePerc := weights[(len(weights)*99)/100]
 
-	slog.Info("Influencer follower threshold", "count", topTenPerc, "99perc", ninetyNinePerc)
+	slog.Info("Influencer follower weight threshold", "weight", topTenPerc, "99perc", ninetyNinePerc)
 
-	minFollows := 1300
-	if topTenPerc < minFollows {
-		topTenPerc = minFollows
+	minWeight := 10.0
+	if topTenPerc < minWeight {
+		topTenPerc = minWeight
 	}
 
 	for userID, user := range sc.graphIndex.Users {
-		if user.FollowerCount >= int32(topTenPerc) {
+		if user.FollowerWeight >= topTenPerc {
 			sc.graphIndex.MarkInfluencer(userID)
 			influencers = append(influencers, userID)
 		}
@@ -254,15 +360,33 @@ func (sc *SimClusters) identifyInfluencers() []int64 {
 	return influencers
 }
 
-// Expects normA := math.Sqrt(float64(a.GetCardinality()))
-// to be passed in so we don't have to redo this operation over and over again
-func BitmapCosineSimilarity(normA, normB float64, a, b *roaring64.Bitmap) float64 {
+// WeightedCosineSimilarity computes cosine similarity between two weighted vectors
+// Expects normA and normB to be pre-computed norms for efficiency
+func WeightedCosineSimilarity(a, b map[int64]float64, normA, normB float64) float64 {
 	if normA == 0 || normB == 0 {
 		return 0
 	}
-	dotProduct := a.AndCardinality(b) // Intersection IS the dot product
+	// Iterate over the smaller map for efficiency
+	small, large := a, b
+	if len(a) > len(b) {
+		small, large = b, a
+	}
+	var dotProduct float64
+	for id, weightA := range small {
+		if weightB, ok := large[id]; ok {
+			dotProduct += weightA * weightB
+		}
+	}
+	return dotProduct / (normA * normB)
+}
 
-	return float64(dotProduct) / float64(normA*normB)
+// WeightedNorm computes the Euclidean norm of a weighted vector
+func WeightedNorm(weights map[int64]float64) float64 {
+	var sum float64
+	for _, w := range weights {
+		sum += w * w
+	}
+	return math.Sqrt(sum)
 }
 
 type matKey struct {
@@ -270,15 +394,28 @@ type matKey struct {
 	B int64
 }
 
-func (sc *SimClusters) influencerMatrixPrecomputation(influencers []int64) (map[int64]float64, map[int64]*MinHashSignature) {
+// hasOverlap checks if two weighted maps share any common keys (cheap pre-filter)
+func hasOverlap(a, b map[int64]float64) bool {
+	small, large := a, b
+	if len(a) > len(b) {
+		small, large = b, a
+	}
+	for id := range small {
+		if _, ok := large[id]; ok {
+			return true
+		}
+	}
+	return false
+}
+
+func (sc *SimClusters) influencerMatrixPrecomputation(influencers []int64) map[int64]float64 {
 	norms := make(map[int64]float64)
-	minhashes := make(map[int64]*MinHashSignature)
 	var maplk sync.Mutex
 
 	var wg sync.WaitGroup
 	sema := make(chan struct{}, sc.MaxConcurrency)
 
-	slog.Info("starting precomputation and run optimization")
+	slog.Info("starting norm precomputation")
 	barpre := progressbar.Default(int64(len(influencers)))
 	for _, uid := range influencers {
 		wg.Add(1)
@@ -288,29 +425,26 @@ func (sc *SimClusters) influencerMatrixPrecomputation(influencers []int64) (map[
 				wg.Done()
 				<-sema
 			}()
-			folset := sc.graphIndex.GetFollowers(uidx)
-			folset.RunOptimize()
-			norm := math.Sqrt(float64(folset.GetCardinality()))
-			mh := ComputeMinHash(folset, 200)
+			followers := sc.graphIndex.GetFollowers(uidx)
+			norm := WeightedNorm(followers)
 
 			maplk.Lock()
 			norms[uidx] = norm
-			minhashes[uidx] = mh
 			maplk.Unlock()
 
 			barpre.Add(1)
 		}(uid)
 	}
 	wg.Wait()
-	slog.Info("precomputation and run optimization complete")
+	slog.Info("norm precomputation complete")
 
-	return norms, minhashes
+	return norms
 }
 
 func (sc *SimClusters) initializeInfluencerEdges(influencers []int64, minThresh float64) map[matKey]float64 {
 	slices.Sort(influencers)
 
-	norms, minhashes := sc.influencerMatrixPrecomputation(influencers)
+	norms := sc.influencerMatrixPrecomputation(influencers)
 
 	var ilk sync.Mutex
 	infMatrix := make(map[matKey]float64)
@@ -331,25 +465,20 @@ func (sc *SimClusters) initializeInfluencerEdges(influencers []int64, minThresh 
 				<-sema
 			}()
 
-			folset := sc.graphIndex.GetFollowers(uidx)
+			followers := sc.graphIndex.GetFollowers(uidx)
 			normA := norms[uidx]
-			mhA := minhashes[uidx]
 
 			lmatrix := make(map[matKey]float64, len(influencers)-ix)
 			for _, ouid := range influencers[ix+1:] {
-				mhB := minhashes[ouid]
-				mhsim := EstimateSimilarity(mhA, mhB)
-
-				if mhsim < minThresh {
-					atomic.AddUint64(&skipped, 1)
+				// Pre-filter: check for common followers before computing similarity
+				otherFollowers := sc.graphIndex.GetFollowers(ouid)
+				if !hasOverlap(followers, otherFollowers) {
+					skipped++
 					continue
 				}
 
-				ofolset := sc.graphIndex.GetFollowers(ouid)
-
 				normB := norms[ouid]
-
-				val := BitmapCosineSimilarity(normA, normB, folset, ofolset)
+				val := WeightedCosineSimilarity(followers, otherFollowers, normA, normB)
 
 				if val < minThresh {
 					continue
@@ -372,7 +501,7 @@ func (sc *SimClusters) initializeInfluencerEdges(influencers []int64, minThresh 
 	wg.Wait()
 	bar.Finish()
 
-	slog.Info("minhash skipped pairs", "count", skipped)
+	slog.Info("overlap pre-filter skipped pairs", "count", skipped)
 
 	var minval float64 = 100000000
 	var maxval, sum float64
@@ -1034,7 +1163,7 @@ func DeterministicSweepOverlapping(
 // ConcurrentMHSearchOverlapping runs the complete overlapping community detection pipeline
 // using Twitter's F(Z) objective function.
 //
-// Returns: map[node_id] -> map[community_id] -> score
+// Returns: (map[node_id] -> map[community_id] -> score, final Z matrix)
 func ConcurrentMHSearchOverlapping(
 	graph *Graph,
 	numCommunities int,
@@ -1044,7 +1173,8 @@ func ConcurrentMHSearchOverlapping(
 	maxCommunitiesPerNode int,
 	epsilon float64,
 	maxNeighborCommunities int,
-) map[int64]map[int]float64 {
+	warmZ ZMatrix,
+) (map[int64]map[int]float64, ZMatrix) {
 	slog.Info("Starting overlapping community detection with F(Z) objective",
 		"nodes", len(graph.Nodes),
 		"edges", len(graph.Edges),
@@ -1053,8 +1183,14 @@ func ConcurrentMHSearchOverlapping(
 		"maxCommPerNode", maxCommunitiesPerNode,
 		"epsilon", epsilon)
 
-	// Initialize Z using neighborhood seeding
-	Z := initializeZNeighborhood(graph, numCommunities)
+	// Initialize Z using warm-start or cold-start (neighborhood seeding)
+	var Z ZMatrix
+	if warmZ != nil {
+		Z = cloneZMatrix(warmZ)
+		slog.Info("Using warm-start Z matrix", "entries", len(Z))
+	} else {
+		Z = initializeZNeighborhood(graph, numCommunities)
+	}
 
 	// Compute initial F(Z) - disabled for performance
 	initialScore := -1.0
@@ -1159,7 +1295,7 @@ func ConcurrentMHSearchOverlapping(
 		"missing_communities", missingCommunities,
 		"avg_communities_per_node", avgCommPerNode)
 
-	return result
+	return result, curZ
 }
 
 func topNInterests(raw map[int]float64, n int) map[int]float64 {
@@ -1201,10 +1337,10 @@ func ComputeInterestedIn(gi *GraphIndex, knownFor map[int64]map[int]float64) map
 	sema := make(chan struct{}, 100)
 
 	// For each consumer (user who follows others)
-	gi.Following.Range(func(consumer int64, producers *roaring64.Bitmap) bool {
+	gi.Following.Range(func(consumer int64, followingMap map[int64]float64) bool {
 		wg.Add(1)
 		sema <- struct{}{}
-		go func(cons int64, folmap *roaring64.Bitmap) {
+		go func(cons int64, folmap map[int64]float64) {
 			defer func() {
 				<-sema
 				wg.Done()
@@ -1212,23 +1348,21 @@ func ComputeInterestedIn(gi *GraphIndex, knownFor map[int64]map[int]float64) map
 
 			interests := make(map[int]float64)
 			total := 0.0
-			// For each producer this consumer follows
-			iter := folmap.Iterator()
-			for iter.HasNext() {
-				fol := int64(iter.Next())
+			// For each producer this consumer follows with their edge weight
+			for fol, edgeWeight := range folmap {
 				if communities, exists := knownFor[fol]; exists {
 					// Influencer may be in multiple communities with different scores
+					// Weight community affiliation by interaction strength
 					for comm, score := range communities {
-						interests[comm] += score
-						total += score
+						interests[comm] += score * edgeWeight
+						total += score * edgeWeight
 					}
 				}
 			}
 
 			if total > 0 {
-				for comm, v := range interests {
-					v /= total
-					interests[comm] = v
+				for comm := range interests {
+					interests[comm] /= total
 				}
 			}
 
@@ -1239,7 +1373,7 @@ func ComputeInterestedIn(gi *GraphIndex, knownFor map[int64]map[int]float64) map
 				interestedIn[cons] = interests
 				lk.Unlock()
 			}
-		}(consumer, producers)
+		}(consumer, followingMap)
 		return true
 	})
 

@@ -2,15 +2,17 @@ package simclusters
 
 // Edge represents a follow relationship in the social graph
 type Edge struct {
-	From int64 // Follower user ID
-	To   int64 // Followed user ID (influencer)
+	From   int64   // Follower user ID
+	To     int64   // Followed user ID (influencer)
+	Weight float64 // Interaction weight (default 1.0 for binary edges)
 }
 
 // User represents a user in the system with their following pattern
 type User struct {
-	ID            int64
-	FollowerCount int32 // Number of followers (for influencer detection)
-	IsInfluencer  bool  // Whether this user is an influencer
+	ID             int64
+	FollowerCount  int32   // Number of followers (deprecated, use FollowerWeight)
+	FollowerWeight float64 // Total incoming interaction weight (for influencer detection)
+	IsInfluencer   bool    // Whether this user is an influencer
 }
 
 // Cluster represents a community/cluster of similar users
@@ -38,6 +40,9 @@ type Config struct {
 	NumClusters          int32   // Target number of clusters
 	MaxIterations        int32   // Max iterations for clustering algorithm
 	ConvergenceThreshold float32 // Convergence threshold for stopping
+
+	// Edge filtering
+	MinEdgeWeight float64 // Minimum weight to keep an edge (0 = no pruning)
 
 	// Streaming settings
 	BatchSize            int32 // Number of edges to batch before processing
