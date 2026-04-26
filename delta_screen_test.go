@@ -256,6 +256,33 @@ func TestDeltaScreenAC5_2_SilentlyDropsNonInfluencers(t *testing.T) {
 	}
 }
 
+func TestWarmZOrNil(t *testing.T) {
+	t.Run("empty Z returns nil", func(t *testing.T) {
+		emptyZ := ZMatrix{}
+		result := WarmZOrNil(emptyZ)
+		if result != nil {
+			t.Error("Expected nil for empty Z, got non-nil")
+		}
+	})
+
+	t.Run("non-empty Z returns Z", func(t *testing.T) {
+		z := ZMatrix{
+			1: func() *roaring64.Bitmap {
+				bm := roaring64.New()
+				bm.Add(10)
+				return bm
+			}(),
+		}
+		result := WarmZOrNil(z)
+		if result == nil {
+			t.Error("Expected non-nil Z, got nil")
+		}
+		if len(result) != 1 {
+			t.Errorf("Expected 1 entry, got %d", len(result))
+		}
+	})
+}
+
 func TestDeltaScreenThresholdEdgeCases(t *testing.T) {
 	tests := []struct {
 		name           string
