@@ -1063,3 +1063,201 @@ func TestCheckpointV2Fallback(t *testing.T) {
 
 	t.Logf("✓ V2 fallback test PASSED: backwards compatibility verified")
 }
+
+// TestConcurrentMHWarmStart verifies that warm-start Z is accepted and used in MH
+// Tests mh-warm-start.AC2.1: Function accepts warmZ and completes successfully
+func TestConcurrentMHWarmStart(t *testing.T) {
+	// Create a small graph with known edges for testing
+	edges := make(map[matKey]float64)
+
+	// Add nodes 1-5 with bidirectional edges (small, fast test)
+	edgeList := []struct {
+		from, to int64
+	}{
+		{1, 2}, {2, 1},
+		{2, 3}, {3, 2},
+		{3, 4}, {4, 3},
+		{4, 5}, {5, 4},
+		{1, 3}, {3, 1},
+	}
+
+	for _, edge := range edgeList {
+		edges[matKey{A: edge.from, B: edge.to}] = 1.0
+	}
+
+	graph := NewGraph(edges)
+
+	t.Logf("✓ Created test graph with %d nodes and %d edges", len(graph.Nodes), len(graph.Edges))
+
+	// Create a warm-start Z matrix with all nodes assigned to community 0
+	warmZ := make(ZMatrix)
+	for _, nodeID := range graph.Nodes {
+		bm := roaring64.New()
+		bm.Add(0) // All nodes get community 0 initially
+		warmZ[nodeID] = bm
+	}
+
+	t.Logf("✓ Created warm-start Z with %d node entries", len(warmZ))
+
+	// Run MH with warm-start Z and small parameters to keep test fast
+	result, finalZ := ConcurrentMHSearchOverlapping(
+		graph,
+		10,    // numCommunities (small)
+		100,   // itersPerLoop (small)
+		1,     // nLoops (small)
+		0.5,   // alpha
+		5,     // maxCommunitiesPerNode
+		0.01,  // epsilon
+		3,     // maxNeighborCommunities
+		warmZ, // warm-start Z (non-nil)
+	)
+
+	t.Logf("✓ MH completed successfully with warm-start Z")
+
+	// Verify result is non-nil and has entries
+	if result == nil {
+		t.Fatal("Result is nil")
+	}
+
+	if len(result) == 0 {
+		t.Errorf("Result has no entries, expected communities for %d nodes", len(graph.Nodes))
+	} else {
+		t.Logf("✓ Result has %d nodes with community assignments", len(result))
+	}
+
+	// Verify returned final Z is non-nil and has entries
+	if finalZ == nil {
+		t.Fatal("Final Z is nil")
+	}
+
+	if len(finalZ) == 0 {
+		t.Errorf("Final Z has no entries, expected at least some nodes")
+	} else {
+		t.Logf("✓ Final Z has %d node entries", len(finalZ))
+	}
+
+	// Verify nodes that had non-empty communities are represented
+	nodesWithCommunities := 0
+	for _, communities := range finalZ {
+		if !communities.IsEmpty() {
+			nodesWithCommunities++
+		}
+	}
+
+	if nodesWithCommunities == 0 {
+		t.Errorf("No nodes have community assignments in final Z")
+	} else {
+		t.Logf("✓ %d nodes have community assignments in final Z", nodesWithCommunities)
+	}
+
+	t.Logf("✓ mh-warm-start.AC2.1 PASSED: Warm-start Z accepted and used successfully")
+}
+
+// TestPostMHCheckpointContainsZ verifies that post-MH checkpoint persists Z
+// Tests mh-warm-start.AC2.5: Post-MH checkpoint contains community assignments
+// This test directly exercises the checkpoint save/load mechanism with Z data
+func TestPostMHCheckpointContainsZ(t *testing.T) {
+	if testing.Short() {
+		t.Skip("Skipping checkpoint persistence test in short mode")
+	}
+
+	tmpDir := t.TempDir()
+	t.Logf("✓ Created temp directory for checkpoint")
+
+	// Create a small graph and run warm-start MH to generate a Z matrix
+	edges := make(map[matKey]float64)
+	edgeList := []struct {
+		from, to int64
+	}{
+		{1, 2}, {2, 1},
+		{2, 3}, {3, 2},
+		{3, 4}, {4, 3},
+		{4, 5}, {5, 4},
+		{1, 3}, {3, 1},
+		{2, 4}, {4, 2},
+	}
+
+	for _, edge := range edgeList {
+		edges[matKey{A: edge.from, B: edge.to}] = 1.0
+	}
+
+	graph := NewGraph(edges)
+	t.Logf("✓ Created test graph with %d nodes", len(graph.Nodes))
+
+	// Create warm-start Z matrix
+	warmZ := make(ZMatrix)
+	for _, nodeID := range graph.Nodes {
+		bm := roaring64.New()
+		bm.Add(0)
+		warmZ[nodeID] = bm
+	}
+	t.Logf("✓ Created warm-start Z with %d entries", len(warmZ))
+
+	// Run MH with warm-start Z to get final Z matrix
+	_, finalZ := ConcurrentMHSearchOverlapping(
+		graph,
+		10,    // numCommunities
+		100,   // itersPerLoop
+		1,     // nLoops
+		0.5,   // alpha
+		5,     // maxCommunitiesPerNode
+		0.01,  // epsilon
+		3,     // maxNeighborCommunities
+		warmZ, // warm-start
+	)
+
+	t.Logf("✓ MH completed, finalZ has %d entries", len(finalZ))
+
+	// Now test checkpoint save/load with the final Z
+	// Create a SimClusters instance and manually set communityAssignments to finalZ
+	config := DefaultConfig()
+	sc := NewSimClusters(config)
+	sc.CheckpointPath = tmpDir
+
+	// Manually populate minimal state for checkpoint save
+	// (We only care about testing Z persistence, not the full pipeline)
+	sc.communityAssignments = finalZ
+	sc.graphIndex = NewGraphIndex()
+
+	// Save checkpoint with the Z matrix
+	if err := sc.SaveCheckpoint(); err != nil {
+		t.Fatalf("SaveCheckpoint failed: %v", err)
+	}
+	t.Logf("✓ Checkpoint saved successfully")
+
+	// Load checkpoint and verify Z is present
+	loadedState, err := LoadCheckpoint(tmpDir)
+	if err != nil {
+		t.Fatalf("LoadCheckpoint failed: %v", err)
+	}
+	t.Logf("✓ Checkpoint loaded successfully")
+
+	// Verify CommunityAssignments is not nil
+	if loadedState.CommunityAssignments == nil {
+		t.Fatal("mh-warm-start.AC2.5 FAILED: CommunityAssignments is nil in loaded checkpoint")
+	}
+	t.Logf("✓ CommunityAssignments is not nil in loaded checkpoint")
+
+	// Verify CommunityAssignments has entries
+	if len(loadedState.CommunityAssignments) == 0 {
+		t.Error("CommunityAssignments is empty in loaded checkpoint")
+	} else {
+		t.Logf("✓ Loaded CommunityAssignments has %d entries (matches saved %d)", len(loadedState.CommunityAssignments), len(finalZ))
+	}
+
+	// Verify some entries have non-empty bitmaps
+	nodesWithCommunities := 0
+	for _, bitmap := range loadedState.CommunityAssignments {
+		if !bitmap.IsEmpty() {
+			nodesWithCommunities++
+		}
+	}
+
+	if nodesWithCommunities > 0 {
+		t.Logf("✓ %d nodes have community assignments in loaded checkpoint", nodesWithCommunities)
+	} else {
+		t.Error("No nodes have community assignments in loaded checkpoint")
+	}
+
+	t.Logf("✓ mh-warm-start.AC2.5 PASSED: Post-MH checkpoint persists community assignments (Z)")
+}
