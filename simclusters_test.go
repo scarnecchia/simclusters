@@ -1,6 +1,10 @@
 package simclusters
 
 import (
+	"encoding/binary"
+	"encoding/json"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
@@ -767,6 +771,23 @@ func TestCheckpointRoundTrip(t *testing.T) {
 	originalState.GraphIndex.Users[5] = &User{ID: 5, FollowerWeight: 6.7, IsInfluencer: true}
 	originalState.GraphIndex.Users[10] = &User{ID: 10, FollowerWeight: 0.9, IsInfluencer: false}
 
+	// Create CommunityAssignments with known entries
+	originalState.CommunityAssignments = make(ZMatrix)
+	bm1 := roaring64.New()
+	bm1.Add(0)
+	bm1.Add(2)
+	originalState.CommunityAssignments[1] = bm1
+
+	bm2 := roaring64.New()
+	bm2.Add(1)
+	originalState.CommunityAssignments[2] = bm2
+
+	bm5 := roaring64.New()
+	bm5.Add(0)
+	bm5.Add(1)
+	bm5.Add(3)
+	originalState.CommunityAssignments[5] = bm5
+
 	// Create temporary directory for checkpoint
 	tmpDir := t.TempDir()
 
@@ -866,5 +887,171 @@ func TestCheckpointRoundTrip(t *testing.T) {
 	}
 	t.Logf("✓ Weighted adjacency data matches")
 
+	// Verify CommunityAssignments (v3 feature)
+	if loadedState.CommunityAssignments == nil {
+		t.Errorf("CommunityAssignments is nil, expected populated ZMatrix")
+	} else {
+		if len(loadedState.CommunityAssignments) != len(originalState.CommunityAssignments) {
+			t.Errorf("CommunityAssignments length mismatch: got %d, expected %d",
+				len(loadedState.CommunityAssignments), len(originalState.CommunityAssignments))
+		}
+
+		for nodeID, originalBitmap := range originalState.CommunityAssignments {
+			loadedBitmap, exists := loadedState.CommunityAssignments[nodeID]
+			if !exists {
+				t.Errorf("Missing CommunityAssignments entry for node %d", nodeID)
+				continue
+			}
+
+			originalComms := originalBitmap.ToArray()
+			loadedComms := loadedBitmap.ToArray()
+
+			if len(loadedComms) != len(originalComms) {
+				t.Errorf("Node %d communities count mismatch: got %d, expected %d",
+					nodeID, len(loadedComms), len(originalComms))
+				continue
+			}
+
+			for i, comm := range originalComms {
+				if i >= len(loadedComms) || loadedComms[i] != comm {
+					t.Errorf("Node %d community mismatch at index %d: got %v, expected %v",
+						nodeID, i, loadedComms, originalComms)
+					break
+				}
+			}
+		}
+		t.Logf("✓ CommunityAssignments match (%d nodes)", len(loadedState.CommunityAssignments))
+	}
+
+	// Verify metadata contains v3 info
+	metadata := CheckpointMetadata{}
+	metadataPath := filepath.Join(tmpDir, "metadata.json")
+	if err := loadJSON(metadataPath, &metadata); err != nil {
+		t.Errorf("Failed to load metadata for verification: %v", err)
+	} else {
+		if metadata.Version != 3 {
+			t.Errorf("Metadata version mismatch: got %d, expected 3", metadata.Version)
+		}
+		if metadata.NumZEntries != len(originalState.CommunityAssignments) {
+			t.Errorf("Metadata NumZEntries mismatch: got %d, expected %d",
+				metadata.NumZEntries, len(originalState.CommunityAssignments))
+		}
+		t.Logf("✓ Metadata v3 format verified (version=3, num_z_entries=%d)", metadata.NumZEntries)
+	}
+
 	t.Logf("✓ Checkpoint round-trip test PASSED: all data preserved")
+}
+
+// TestCheckpointV2Fallback verifies backwards compatibility with v2 checkpoints
+// Tests Task 5: v2 fallback without communities.bin
+func TestCheckpointV2Fallback(t *testing.T) {
+	tmpDir := t.TempDir()
+
+	// Create a v2-format metadata (no num_z_entries field)
+	v2Metadata := map[string]interface{}{
+		"version":           2,
+		"timestamp":         1234567890,
+		"num_influencers":   2,
+		"num_users":         3,
+		"num_matrix_edges":  2,
+		"num_following":     2,
+		"num_followers":     2,
+	}
+
+	metadataPath := filepath.Join(tmpDir, "metadata.json")
+	metadataFile, err := os.Create(metadataPath)
+	if err != nil {
+		t.Fatalf("Failed to create metadata file: %v", err)
+	}
+	if err := json.NewEncoder(metadataFile).Encode(v2Metadata); err != nil {
+		metadataFile.Close()
+		t.Fatalf("Failed to write metadata: %v", err)
+	}
+	metadataFile.Close()
+	t.Logf("✓ Created v2 metadata.json")
+
+	// Create minimal valid binary files for other components
+	// We'll create very simple, minimal versions that LoadCheckpoint can read
+
+	// Create influencers.bin (just a count of 2 influencers)
+	influencersPath := filepath.Join(tmpDir, "influencers.bin")
+	influencersFile, err := os.Create(influencersPath)
+	if err != nil {
+		t.Fatalf("Failed to create influencers.bin: %v", err)
+	}
+	binary.Write(influencersFile, binary.LittleEndian, int64(2))
+	binary.Write(influencersFile, binary.LittleEndian, int64(1))
+	binary.Write(influencersFile, binary.LittleEndian, int64(2))
+	influencersFile.Close()
+	t.Logf("✓ Created influencers.bin")
+
+	// Create matrix.bin (just a count of 2 edges)
+	matrixPath := filepath.Join(tmpDir, "matrix.bin")
+	matrixFile, err := os.Create(matrixPath)
+	if err != nil {
+		t.Fatalf("Failed to create matrix.bin: %v", err)
+	}
+	binary.Write(matrixFile, binary.LittleEndian, int64(2))
+	// Edge 1: {A: 1, B: 2, V: 0.5}
+	binary.Write(matrixFile, binary.LittleEndian, int64(1))
+	binary.Write(matrixFile, binary.LittleEndian, int64(2))
+	binary.Write(matrixFile, binary.LittleEndian, float64(0.5))
+	// Edge 2: {A: 2, B: 1, V: 0.3}
+	binary.Write(matrixFile, binary.LittleEndian, int64(2))
+	binary.Write(matrixFile, binary.LittleEndian, int64(1))
+	binary.Write(matrixFile, binary.LittleEndian, float64(0.3))
+	matrixFile.Close()
+	t.Logf("✓ Created matrix.bin")
+
+	// Create users.bin (just a count of 0 users for simplicity)
+	usersPath := filepath.Join(tmpDir, "users.bin")
+	usersFile, err := os.Create(usersPath)
+	if err != nil {
+		t.Fatalf("Failed to create users.bin: %v", err)
+	}
+	binary.Write(usersFile, binary.LittleEndian, int64(0))
+	usersFile.Close()
+	t.Logf("✓ Created users.bin")
+
+	// Create following.bin (empty file for 0 following relationships)
+	followingPath := filepath.Join(tmpDir, "following.bin")
+	_, err = os.Create(followingPath)
+	if err != nil {
+		t.Fatalf("Failed to create following.bin: %v", err)
+	}
+	t.Logf("✓ Created following.bin")
+
+	// Create followers.bin (empty file for 0 follower relationships)
+	followersPath := filepath.Join(tmpDir, "followers.bin")
+	_, err = os.Create(followersPath)
+	if err != nil {
+		t.Fatalf("Failed to create followers.bin: %v", err)
+	}
+	t.Logf("✓ Created followers.bin")
+
+	// Note: We do NOT create communities.bin (simulating a v2 checkpoint)
+
+	// Load checkpoint
+	loadedState, err := LoadCheckpoint(tmpDir)
+	if err != nil {
+		t.Fatalf("Failed to load v2 checkpoint: %v", err)
+	}
+	t.Logf("✓ Checkpoint loaded successfully (no error)")
+
+	// Verify no error and CommunityAssignments is nil
+	if loadedState.CommunityAssignments != nil {
+		t.Errorf("CommunityAssignments should be nil for v2 checkpoint, got %v", loadedState.CommunityAssignments)
+	}
+	t.Logf("✓ CommunityAssignments is nil (as expected for v2)")
+
+	// Verify basic state was loaded
+	if len(loadedState.Influencers) != 2 {
+		t.Errorf("Expected 2 influencers, got %d", len(loadedState.Influencers))
+	}
+	if len(loadedState.InfluencerMatrix) != 2 {
+		t.Errorf("Expected 2 matrix edges, got %d", len(loadedState.InfluencerMatrix))
+	}
+	t.Logf("✓ V2 checkpoint data loaded correctly")
+
+	t.Logf("✓ V2 fallback test PASSED: backwards compatibility verified")
 }
