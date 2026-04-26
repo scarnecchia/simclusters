@@ -245,6 +245,12 @@ func runClustering(ctx context.Context, cmd *cli.Command) error {
 
 	checkpointPath := cmd.String("checkpoint")
 	fromCheckpoint := cmd.String("from-checkpoint")
+	coldStart := cmd.Bool("cold-start")
+
+	// Mutual exclusion check
+	if coldStart && cmd.IsSet("delta-threshold") {
+		return fmt.Errorf("--cold-start and --delta-threshold are mutually exclusive")
+	}
 
 	// Set checkpoint path if provided
 	if checkpointPath != "" {
