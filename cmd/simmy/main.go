@@ -236,44 +236,7 @@ func loadEdgesFromFile(simc *simclusters.SimClusters, fn string, minWeight float
 	return loaded, pruned, nil
 }
 
-func runClustering(ctx context.Context, cmd *cli.Command) error {
-	cfg := simclusters.DefaultConfig()
-	minEdgeWeight := cmd.Float64("min-edge-weight")
-	cfg.MinEdgeWeight = minEdgeWeight
-
-	simc := simclusters.NewSimClusters(cfg)
-
-	checkpointPath := cmd.String("checkpoint")
-	fromCheckpoint := cmd.String("from-checkpoint")
-	coldStart := cmd.Bool("cold-start")
-
-	// Mutual exclusion check
-	if coldStart && cmd.IsSet("delta-threshold") {
-		return fmt.Errorf("--cold-start and --delta-threshold are mutually exclusive")
-	}
-
-	// Set checkpoint path if provided
-	if checkpointPath != "" {
-		simc.CheckpointPath = checkpointPath
-		slog.Info("Checkpoint will be saved to", "path", checkpointPath)
-	}
-
-	// If resuming from checkpoint, skip data loading
-	if fromCheckpoint != "" {
-		slog.Info("Resuming computation from checkpoint", "path", fromCheckpoint)
-		return simc.ComputeClustersFromCheckpoint(fromCheckpoint)
-	}
-
-	if minEdgeWeight > 0 {
-		slog.Info("Edge pruning enabled", "min_weight", minEdgeWeight)
-	}
-
-	// Load data files
-	files := cmd.Args().Slice()
-	if len(files) == 0 {
-		return fmt.Errorf("no input files provided")
-	}
-
+func loadEdgeFiles(simc *simclusters.SimClusters, files []string, minEdgeWeight float64) error {
 	bar := progressbar.Default(int64(len(files)))
 	var totalLoaded, totalPruned int64
 	var wg sync.WaitGroup
@@ -305,12 +268,77 @@ func runClustering(ctx context.Context, cmd *cli.Command) error {
 			"pruned", totalPruned,
 			"prune_rate", fmt.Sprintf("%.1f%%", 100*float64(totalPruned)/float64(totalLoaded+totalPruned)))
 	}
+	return nil
+}
 
-	if err := simc.ComputeClusters(); err != nil {
+func runClustering(ctx context.Context, cmd *cli.Command) error {
+	cfg := simclusters.DefaultConfig()
+	minEdgeWeight := cmd.Float64("min-edge-weight")
+	cfg.MinEdgeWeight = minEdgeWeight
+
+	simc := simclusters.NewSimClusters(cfg)
+
+	checkpointPath := cmd.String("checkpoint")
+	fromCheckpoint := cmd.String("from-checkpoint")
+	coldStart := cmd.Bool("cold-start")
+	deltaThreshold := cmd.Float64("delta-threshold")
+
+	// Mutual exclusion check
+	if coldStart && cmd.IsSet("delta-threshold") {
+		return fmt.Errorf("--cold-start and --delta-threshold are mutually exclusive")
+	}
+
+	// Set checkpoint path if provided
+	if checkpointPath != "" {
+		simc.CheckpointPath = checkpointPath
+		slog.Info("Checkpoint will be saved to", "path", checkpointPath)
+	}
+
+	if minEdgeWeight > 0 {
+		slog.Info("Edge pruning enabled", "min_weight", minEdgeWeight)
+	}
+
+	// Get edge files from arguments
+	files := cmd.Args().Slice()
+
+	// Three-way decision logic
+	if fromCheckpoint != "" {
+		if len(files) > 0 {
+			// Warm-start path: checkpoint + fresh edges
+			slog.Info("Warm-start mode: loading checkpoint and fresh edges",
+				"checkpoint", fromCheckpoint,
+				"edge_files", len(files),
+				"cold_start", coldStart,
+				"delta_threshold", deltaThreshold)
+
+			// Load fresh edges into the new graph
+			if err := loadEdgeFiles(simc, files, minEdgeWeight); err != nil {
+				return err
+			}
+
+			// Set checkpoint path for saving (use from-checkpoint path unless explicitly overridden)
+			if checkpointPath == "" {
+				simc.CheckpointPath = fromCheckpoint
+			}
+
+			return simc.ComputeClustersWarmStart(fromCheckpoint, deltaThreshold, coldStart)
+		}
+
+		// Legacy resume path: checkpoint only, no fresh edges
+		slog.Info("Resuming computation from checkpoint (legacy mode)", "path", fromCheckpoint)
+		return simc.ComputeClustersFromCheckpoint(fromCheckpoint)
+	}
+
+	// Cold-start path: edge files only
+	if len(files) == 0 {
+		return fmt.Errorf("no input files provided")
+	}
+
+	if err := loadEdgeFiles(simc, files, minEdgeWeight); err != nil {
 		return err
 	}
 
-	return nil
+	return simc.ComputeClusters()
 }
 
 // database table for user repo lookups

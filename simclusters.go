@@ -214,6 +214,95 @@ func (sc *SimClusters) ComputeClustersFromCheckpoint(checkpointPath string) erro
 	return sc.saveClusteringResults(influencerCommunities)
 }
 
+// ComputeClustersWarmStart orchestrates the warm-start flow:
+// loads old checkpoint, uses fresh graph (already loaded), delta-screens,
+// and runs MH with warm Z.
+func (sc *SimClusters) ComputeClustersWarmStart(checkpointPath string, deltaThreshold float64, coldStart bool) error {
+	slog.Info("Loading checkpoint for warm-start...", "path", checkpointPath)
+
+	oldState, err := LoadCheckpoint(checkpointPath)
+	if err != nil {
+		return fmt.Errorf("failed to load checkpoint: %w", err)
+	}
+
+	sc.mu.Lock()
+	defer sc.mu.Unlock()
+
+	// Capture old graph before overwriting
+	oldGraph := oldState.GraphIndex
+
+	slog.Info("Identifying influencers from new graph...")
+	influencers := sc.identifyInfluencers()
+
+	slog.Info("Building influencer matrix from new graph...", "count", len(influencers))
+	matrix := sc.initializeInfluencerEdges(influencers, 0.1)
+	sc.influencerMatrix = matrix
+
+	// Save checkpoint after building influencer matrix
+	if sc.CheckpointPath != "" {
+		slog.Info("Saving checkpoint after initializeInfluencerEdges...")
+		if err := sc.SaveCheckpoint(); err != nil {
+			return fmt.Errorf("checkpoint save failed: %w", err)
+		}
+	}
+
+	// Determine warm Z via delta-screening
+	var warmZ ZMatrix
+	if !coldStart && oldState.CommunityAssignments != nil {
+		newInfluencers := make(map[int64]bool, len(influencers))
+		for _, id := range influencers {
+			newInfluencers[id] = true
+		}
+		screenedZ, stats := DeltaScreen(oldGraph, sc.graphIndex, oldState.CommunityAssignments, newInfluencers, 15_000, deltaThreshold)
+		slog.Info("Delta-screening results", "retained", stats.Retained, "reset", stats.Reset, "removed", stats.Removed, "added", stats.Added)
+		warmZ = WarmZOrNil(screenedZ)
+	} else {
+		if coldStart {
+			slog.Info("Cold-start forced via --cold-start flag")
+		} else {
+			slog.Warn("No community assignments in checkpoint (v2 checkpoint); cold-starting Z")
+		}
+	}
+
+	// Build graph and run MH
+	g := NewGraph(sc.influencerMatrix)
+
+	influencerCommunities, finalZ := ConcurrentMHSearchOverlapping(
+		g,
+		15_000,                 // numCommunities
+		200_000,                // iters per loop
+		25,                     // total loops
+		alpha,                  // alpha parameter
+		maxCommPerNode,         // max communities per node
+		epsilon,                // random exploration rate
+		maxNeighborCommunities, // cap on neighborhood
+		warmZ,
+	)
+
+	// Count unique communities that have at least one member
+	uniqueCommunities := make(map[int]bool)
+	for _, comms := range influencerCommunities {
+		for comm := range comms {
+			uniqueCommunities[comm] = true
+		}
+	}
+
+	slog.Info("Community detection complete",
+		"influencers_assigned", len(influencerCommunities),
+		"unique_communities", len(uniqueCommunities))
+
+	// Save post-MH checkpoint with Z
+	sc.communityAssignments = finalZ
+	if sc.CheckpointPath != "" {
+		slog.Info("Saving post-MH checkpoint with community assignments...")
+		if err := sc.SaveCheckpoint(); err != nil {
+			slog.Error("Failed to save post-MH checkpoint", "error", err)
+		}
+	}
+
+	return sc.saveClusteringResults(influencerCommunities)
+}
+
 // savePostMHCheckpoint stores the final Z matrix and saves checkpoint
 func (sc *SimClusters) savePostMHCheckpoint(finalZ ZMatrix) {
 	sc.communityAssignments = finalZ
