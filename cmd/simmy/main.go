@@ -67,6 +67,15 @@ func main() {
 						Usage: "Minimum edge weight to keep (edges below this are pruned at load time)",
 						Value: 0,
 					},
+					&cli.BoolFlag{
+						Name:  "cold-start",
+						Usage: "Force random Z initialisation even when checkpoint contains Z matrix",
+					},
+					&cli.Float64Flag{
+						Name:  "delta-threshold",
+						Usage: "Cosine distance threshold for delta-screening (0.0=reset all, 1.0=keep all)",
+						Value: 0.3,
+					},
 				},
 				Action: runClustering,
 			},
