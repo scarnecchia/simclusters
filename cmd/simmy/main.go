@@ -269,6 +269,8 @@ func loadEdgeFiles(simc *simclusters.SimClusters, files []string, minEdgeWeight 
 
 			loaded, pruned, err := loadEdgesFromFile(simc, file, minEdgeWeight)
 			if err != nil {
+				// Per-file errors are logged but not fatal; partial loads are acceptable
+				// since corrupted/missing files are common in incremental edge ingestion.
 				slog.Error("failed to load edges", "file", file, "error", err)
 				return
 			}

@@ -291,14 +291,7 @@ func (sc *SimClusters) ComputeClustersWarmStart(checkpointPath string, deltaThre
 		"influencers_assigned", len(influencerCommunities),
 		"unique_communities", len(uniqueCommunities))
 
-	// Save post-MH checkpoint with Z
-	sc.communityAssignments = finalZ
-	if sc.CheckpointPath != "" {
-		slog.Info("Saving post-MH checkpoint with community assignments...")
-		if err := sc.SaveCheckpoint(); err != nil {
-			slog.Error("Failed to save post-MH checkpoint", "error", err)
-		}
-	}
+	sc.savePostMHCheckpoint(finalZ)
 
 	return sc.saveClusteringResults(influencerCommunities)
 }

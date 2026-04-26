@@ -10,7 +10,6 @@ simmy-linux-amd64
 *.exe
 *.exe~
 *.dll
-*.so
 *.dylib
 
 # Test binaries, build files
