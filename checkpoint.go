@@ -2,6 +2,7 @@ package simclusters
 
 import (
 	"bufio"
+	"bytes"
 	"encoding/binary"
 	"encoding/json"
 	"fmt"
@@ -12,19 +13,21 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/RoaringBitmap/roaring/v2/roaring64"
 	"golang.org/x/sync/errgroup"
 )
 
-const checkpointVersion = 2
+const checkpointVersion = 3
 
 // Progress logging frequency
 const progressFreq = 10000
 
 // CheckpointState represents the state to be saved/loaded
 type CheckpointState struct {
-	Influencers      []int64
-	InfluencerMatrix map[matKey]float64
-	GraphIndex       *GraphIndex
+	Influencers          []int64
+	InfluencerMatrix     map[matKey]float64
+	GraphIndex           *GraphIndex
+	CommunityAssignments ZMatrix
 }
 
 // CheckpointMetadata stores metadata about the checkpoint
@@ -36,6 +39,7 @@ type CheckpointMetadata struct {
 	NumMatrixEdges int   `json:"num_matrix_edges"`
 	NumFollowing   int   `json:"num_following"`
 	NumFollowers   int   `json:"num_followers"`
+	NumZEntries    int   `json:"num_z_entries"`
 }
 
 // matKeyJSON is used for JSON serialization of matKey
@@ -69,6 +73,9 @@ func SaveCheckpoint(dirPath string, state *CheckpointState) error {
 
 	var errgrp errgroup.Group
 
+	// Count Z matrix entries
+	numZEntries := len(state.CommunityAssignments)
+
 	// Save metadata
 	metadata := CheckpointMetadata{
 		Version:        checkpointVersion,
@@ -78,6 +85,7 @@ func SaveCheckpoint(dirPath string, state *CheckpointState) error {
 		NumMatrixEdges: len(state.InfluencerMatrix),
 		NumFollowing:   numFollowing,
 		NumFollowers:   numFollowers,
+		NumZEntries:    numZEntries,
 	}
 
 	errgrp.Go(func() error {
@@ -132,6 +140,17 @@ func SaveCheckpoint(dirPath string, state *CheckpointState) error {
 		return nil
 	})
 
+	// Save community assignments (if present)
+	if state.CommunityAssignments != nil {
+		errgrp.Go(func() error {
+			slog.Info("Saving community assignments", "count", numZEntries)
+			if err := saveCommunities(filepath.Join(dirPath, "communities.bin"), state.CommunityAssignments); err != nil {
+				return fmt.Errorf("failed to save communities: %w", err)
+			}
+			return nil
+		})
+	}
+
 	if err := errgrp.Wait(); err != nil {
 		return err
 	}
@@ -160,8 +179,8 @@ func LoadCheckpoint(dirPath string) (*CheckpointState, error) {
 	if err := loadJSON(filepath.Join(dirPath, "metadata.json"), &metadata); err != nil {
 		return nil, fmt.Errorf("failed to load metadata: %w", err)
 	}
-	if metadata.Version != checkpointVersion {
-		return nil, fmt.Errorf("checkpoint version mismatch: expected %d, got %d", checkpointVersion, metadata.Version)
+	if metadata.Version != 3 && metadata.Version != 2 {
+		return nil, fmt.Errorf("checkpoint version mismatch: expected 2 or 3, got %d", metadata.Version)
 	}
 
 	slog.Info("Checkpoint metadata loaded",
@@ -229,6 +248,29 @@ func LoadCheckpoint(dirPath string) (*CheckpointState, error) {
 		}
 		return nil
 	})
+
+	// Load community assignments (v3 only)
+	if metadata.Version >= 3 {
+		commPath := filepath.Join(dirPath, "communities.bin")
+		if _, err := os.Stat(commPath); err == nil {
+			errgrp.Go(func() error {
+				slog.Info("Loading community assignments...")
+				z, err := loadCommunities(commPath)
+				if err != nil {
+					return fmt.Errorf("failed to load communities: %w", err)
+				}
+				state.CommunityAssignments = z
+				slog.Info("Community assignments loaded", "count", len(z))
+				return nil
+			})
+		} else if os.IsNotExist(err) {
+			slog.Debug("No community assignments file found (v3 checkpoint without Z)")
+		} else {
+			return nil, fmt.Errorf("failed to stat communities.bin: %w", err)
+		}
+	} else {
+		slog.Warn("Checkpoint v2 detected: no community assignments available (will cold-start Z)")
+	}
 
 	if err := errgrp.Wait(); err != nil {
 		return nil, err
@@ -648,4 +690,111 @@ func loadUsersBin(path string) (map[int64]*User, error) {
 	}
 
 	return users, nil
+}
+
+// saveCommunities saves community assignments (Z matrix) in binary format
+// Format: [numEntries: int64][nodeID: int64][bitmapSizeBytes: int64][roaring bitmap bytes...]...
+func saveCommunities(path string, z ZMatrix) error {
+	f, err := os.Create(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+
+	w := bufio.NewWriterSize(f, 256*1024)
+	defer w.Flush()
+
+	// Write number of entries
+	numEntries := int64(len(z))
+	if err := binary.Write(w, binary.LittleEndian, numEntries); err != nil {
+		return fmt.Errorf("failed to write numEntries: %w", err)
+	}
+
+	// Write each node and its bitmap
+	i := 0
+	for nodeID, bitmap := range z {
+		if err := binary.Write(w, binary.LittleEndian, nodeID); err != nil {
+			return fmt.Errorf("failed to write nodeID: %w", err)
+		}
+
+		// Get bitmap bytes
+		bitmapBuf := &bytes.Buffer{}
+		if _, err := bitmap.WriteTo(bitmapBuf); err != nil {
+			return fmt.Errorf("failed to write bitmap for node %d: %w", nodeID, err)
+		}
+		bitmapBytes := bitmapBuf.Bytes()
+
+		// Write bitmap size
+		bitmapSize := int64(len(bitmapBytes))
+		if err := binary.Write(w, binary.LittleEndian, bitmapSize); err != nil {
+			return fmt.Errorf("failed to write bitmapSize: %w", err)
+		}
+
+		// Write bitmap bytes
+		if _, err := w.Write(bitmapBytes); err != nil {
+			return fmt.Errorf("failed to write bitmap bytes: %w", err)
+		}
+
+		i++
+		if i%progressFreq == 0 {
+			slog.Debug("Community save progress", "saved", i, "total", len(z))
+		}
+	}
+
+	return w.Flush()
+}
+
+// loadCommunities loads community assignments (Z matrix) from binary format
+func loadCommunities(path string) (ZMatrix, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+
+	r := bufio.NewReaderSize(f, 256*1024)
+
+	// Read number of entries
+	var numEntries int64
+	if err := binary.Read(r, binary.LittleEndian, &numEntries); err != nil {
+		return nil, fmt.Errorf("failed to read numEntries: %w", err)
+	}
+
+	// Create Z matrix
+	z := make(ZMatrix, numEntries)
+
+	// Read each node and its bitmap
+	for i := int64(0); i < numEntries; i++ {
+		var nodeID int64
+		if err := binary.Read(r, binary.LittleEndian, &nodeID); err != nil {
+			return nil, fmt.Errorf("failed to read nodeID: %w", err)
+		}
+
+		// Read bitmap size
+		var bitmapSize int64
+		if err := binary.Read(r, binary.LittleEndian, &bitmapSize); err != nil {
+			return nil, fmt.Errorf("failed to read bitmapSize: %w", err)
+		}
+
+		// Validate bitmap size
+		if bitmapSize < 0 || bitmapSize > 100*1024*1024 { // Max 100MB per bitmap
+			return nil, fmt.Errorf("invalid bitmapSize %d for node %d", bitmapSize, nodeID)
+		}
+
+		// Read bitmap bytes
+		limitReader := io.LimitReader(r, bitmapSize)
+		bitmap := roaring64.New()
+		if _, err := bitmap.ReadFrom(limitReader); err != nil {
+			return nil, fmt.Errorf("failed to read bitmap for node %d: %w", nodeID, err)
+		}
+
+		z[nodeID] = bitmap
+
+		if (i+1)%int64(progressFreq) == 0 {
+			slog.Debug("Community load progress", "loaded", i+1, "total", numEntries)
+		}
+	}
+
+	slog.Info("Community assignments loaded", "count", len(z))
+	return z, nil
 }
