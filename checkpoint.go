@@ -260,7 +260,6 @@ func LoadCheckpoint(dirPath string) (*CheckpointState, error) {
 					return fmt.Errorf("failed to load communities: %w", err)
 				}
 				state.CommunityAssignments = z
-				slog.Info("Community assignments loaded", "count", len(z))
 				return nil
 			})
 		} else if os.IsNotExist(err) {
@@ -758,6 +757,11 @@ func loadCommunities(path string) (ZMatrix, error) {
 	var numEntries int64
 	if err := binary.Read(r, binary.LittleEndian, &numEntries); err != nil {
 		return nil, fmt.Errorf("failed to read numEntries: %w", err)
+	}
+
+	// Validate numEntries (defense-in-depth against corrupt files)
+	if numEntries < 0 || numEntries > 10000000 { // Max 10M entries
+		return nil, fmt.Errorf("invalid numEntries %d", numEntries)
 	}
 
 	// Create Z matrix

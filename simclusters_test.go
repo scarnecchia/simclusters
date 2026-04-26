@@ -597,13 +597,13 @@ func testWeightedEdgePropagationInPipeline(t *testing.T) {
 	// Users 1-5 are influencers in community 100
 	// Users 11-15 are influencers in community 200
 	knownFor := make(map[int64]map[int]float64)
-	knownFor[1] = map[int]float64{100: 1.0}     // User 1 in community 100
-	knownFor[2] = map[int]float64{100: 0.9}     // User 2 in community 100
-	knownFor[3] = map[int]float64{100: 0.85}    // User 3 in community 100
-	knownFor[4] = map[int]float64{100: 0.8}     // User 4 in community 100
-	knownFor[11] = map[int]float64{200: 1.0}    // User 11 in community 200
-	knownFor[12] = map[int]float64{200: 0.95}   // User 12 in community 200
-	knownFor[13] = map[int]float64{200: 0.9}    // User 13 in community 200
+	knownFor[1] = map[int]float64{100: 1.0}   // User 1 in community 100
+	knownFor[2] = map[int]float64{100: 0.9}   // User 2 in community 100
+	knownFor[3] = map[int]float64{100: 0.85}  // User 3 in community 100
+	knownFor[4] = map[int]float64{100: 0.8}   // User 4 in community 100
+	knownFor[11] = map[int]float64{200: 1.0}  // User 11 in community 200
+	knownFor[12] = map[int]float64{200: 0.95} // User 12 in community 200
+	knownFor[13] = map[int]float64{200: 0.9}  // User 13 in community 200
 
 	// Run ComputeInterestedIn to propagate community affiliation through weighted edges
 	interestedIn := ComputeInterestedIn(sc.graphIndex, knownFor)
@@ -666,7 +666,7 @@ func testWeightedEdgePropagationInPipeline(t *testing.T) {
 	// Verify strong-connection users from group A also got community interest
 	user1Interests := interestedIn[2]
 	if user1Interests == nil {
-		t.Logf("Note: User 2 (from strong group) has no community interests "+
+		t.Logf("Note: User 2 (from strong group) has no community interests " +
 			"(may not follow influencers, or influencers not in knownFor)")
 	} else {
 		t.Logf("✓ User 2 (strong group) has %d community interests", len(user1Interests))
@@ -707,7 +707,7 @@ func testWeightedCosineSimilarity(t *testing.T) {
 			b:        map[int64]float64{1: 1.0, 3: 2.0},
 			normA:    2.236, // sqrt(5) = sqrt(2^2 + 1^2)
 			normB:    2.236, // sqrt(5) = sqrt(1^2 + 2^2)
-			expected: 0.4, // dot(a,b)=2.0*1.0=2.0, similarity=2.0/(sqrt(5)*sqrt(5))=2.0/5=0.4
+			expected: 0.4,   // dot(a,b)=2.0*1.0=2.0, similarity=2.0/(sqrt(5)*sqrt(5))=2.0/5=0.4
 		},
 		{
 			name:     "zero norm",
@@ -949,13 +949,13 @@ func TestCheckpointV2Fallback(t *testing.T) {
 
 	// Create a v2-format metadata (no num_z_entries field)
 	v2Metadata := map[string]interface{}{
-		"version":           2,
-		"timestamp":         1234567890,
-		"num_influencers":   2,
-		"num_users":         3,
-		"num_matrix_edges":  2,
-		"num_following":     2,
-		"num_followers":     2,
+		"version":          2,
+		"timestamp":        1234567890,
+		"num_influencers":  2,
+		"num_users":        3,
+		"num_matrix_edges": 2,
+		"num_following":    2,
+		"num_followers":    2,
 	}
 
 	metadataPath := filepath.Join(tmpDir, "metadata.json")
@@ -970,6 +970,14 @@ func TestCheckpointV2Fallback(t *testing.T) {
 	metadataFile.Close()
 	t.Logf("✓ Created v2 metadata.json")
 
+	// Helper to write binary data with error checking
+	mustWrite := func(f *os.File, data interface{}) {
+		t.Helper()
+		if err := binary.Write(f, binary.LittleEndian, data); err != nil {
+			t.Fatalf("Failed to write test fixture data: %v", err)
+		}
+	}
+
 	// Create minimal valid binary files for other components
 	// We'll create very simple, minimal versions that LoadCheckpoint can read
 
@@ -979,9 +987,9 @@ func TestCheckpointV2Fallback(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Failed to create influencers.bin: %v", err)
 	}
-	binary.Write(influencersFile, binary.LittleEndian, int64(2))
-	binary.Write(influencersFile, binary.LittleEndian, int64(1))
-	binary.Write(influencersFile, binary.LittleEndian, int64(2))
+	mustWrite(influencersFile, int64(2))
+	mustWrite(influencersFile, int64(1))
+	mustWrite(influencersFile, int64(2))
 	influencersFile.Close()
 	t.Logf("✓ Created influencers.bin")
 
@@ -991,15 +999,15 @@ func TestCheckpointV2Fallback(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Failed to create matrix.bin: %v", err)
 	}
-	binary.Write(matrixFile, binary.LittleEndian, int64(2))
+	mustWrite(matrixFile, int64(2))
 	// Edge 1: {A: 1, B: 2, V: 0.5}
-	binary.Write(matrixFile, binary.LittleEndian, int64(1))
-	binary.Write(matrixFile, binary.LittleEndian, int64(2))
-	binary.Write(matrixFile, binary.LittleEndian, float64(0.5))
+	mustWrite(matrixFile, int64(1))
+	mustWrite(matrixFile, int64(2))
+	mustWrite(matrixFile, float64(0.5))
 	// Edge 2: {A: 2, B: 1, V: 0.3}
-	binary.Write(matrixFile, binary.LittleEndian, int64(2))
-	binary.Write(matrixFile, binary.LittleEndian, int64(1))
-	binary.Write(matrixFile, binary.LittleEndian, float64(0.3))
+	mustWrite(matrixFile, int64(2))
+	mustWrite(matrixFile, int64(1))
+	mustWrite(matrixFile, float64(0.3))
 	matrixFile.Close()
 	t.Logf("✓ Created matrix.bin")
 
@@ -1009,7 +1017,7 @@ func TestCheckpointV2Fallback(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Failed to create users.bin: %v", err)
 	}
-	binary.Write(usersFile, binary.LittleEndian, int64(0))
+	mustWrite(usersFile, int64(0))
 	usersFile.Close()
 	t.Logf("✓ Created users.bin")
 
