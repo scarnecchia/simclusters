@@ -147,14 +147,7 @@ func (sc *SimClusters) ComputeClusters() error {
 		"influencers_assigned", len(influencerCommunities),
 		"unique_communities", len(uniqueCommunities))
 
-	// Store the final Z matrix and save checkpoint
-	sc.communityAssignments = finalZ
-	if sc.CheckpointPath != "" {
-		slog.Info("Saving post-MH checkpoint with community assignments...")
-		if err := sc.SaveCheckpoint(); err != nil {
-			slog.Error("Failed to save post-MH checkpoint", "error", err)
-		}
-	}
+	sc.savePostMHCheckpoint(finalZ)
 
 	return sc.saveClusteringResults(influencerCommunities)
 }
@@ -177,6 +170,11 @@ func (sc *SimClusters) ComputeClustersFromCheckpoint(checkpointPath string) erro
 	influencers := state.Influencers
 
 	slog.Info("Checkpoint loaded", "influencers", len(influencers), "matrix_edges", len(sc.influencerMatrix))
+
+	// Checkpoint may contain previous community assignments (not used in cold-start mode)
+	if len(state.CommunityAssignments) > 0 {
+		slog.Info("Checkpoint contains community assignments (not used in cold-start mode)", "entries", len(state.CommunityAssignments))
+	}
 
 	// Continue with clustering from the checkpoint
 	for k, v := range sc.influencerMatrix {
@@ -211,7 +209,13 @@ func (sc *SimClusters) ComputeClustersFromCheckpoint(checkpointPath string) erro
 		"influencers_assigned", len(influencerCommunities),
 		"unique_communities", len(uniqueCommunities))
 
-	// Store the final Z matrix and save checkpoint
+	sc.savePostMHCheckpoint(finalZ)
+
+	return sc.saveClusteringResults(influencerCommunities)
+}
+
+// savePostMHCheckpoint stores the final Z matrix and saves checkpoint
+func (sc *SimClusters) savePostMHCheckpoint(finalZ ZMatrix) {
 	sc.communityAssignments = finalZ
 	if sc.CheckpointPath != "" {
 		slog.Info("Saving post-MH checkpoint with community assignments...")
@@ -219,8 +223,6 @@ func (sc *SimClusters) ComputeClustersFromCheckpoint(checkpointPath string) erro
 			slog.Error("Failed to save post-MH checkpoint", "error", err)
 		}
 	}
-
-	return sc.saveClusteringResults(influencerCommunities)
 }
 
 // SaveCheckpoint saves the current state to disk
@@ -1102,7 +1104,7 @@ func ConcurrentMHSearchOverlapping(
 	// Initialize Z using warm-start or cold-start (neighborhood seeding)
 	var Z ZMatrix
 	if warmZ != nil {
-		Z = warmZ
+		Z = cloneZMatrix(warmZ)
 		slog.Info("Using warm-start Z matrix", "entries", len(Z))
 	} else {
 		Z = initializeZNeighborhood(graph, numCommunities)

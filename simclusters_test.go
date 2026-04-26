@@ -1261,3 +1261,80 @@ func TestPostMHCheckpointContainsZ(t *testing.T) {
 
 	t.Logf("✓ mh-warm-start.AC2.5 PASSED: Post-MH checkpoint persists community assignments (Z)")
 }
+
+// TestConcurrentMHColdStart verifies that cold-start (nil warmZ) path works correctly
+// Tests mh-warm-start.AC2.2: When warmZ is nil, behaviour is identical to current cold-start
+func TestConcurrentMHColdStart(t *testing.T) {
+	// Create a small graph with known edges for testing (same as warm-start test)
+	edges := make(map[matKey]float64)
+
+	edgeList := []struct {
+		from, to int64
+	}{
+		{1, 2}, {2, 1},
+		{2, 3}, {3, 2},
+		{3, 4}, {4, 3},
+		{4, 5}, {5, 4},
+		{1, 3}, {3, 1},
+	}
+
+	for _, edge := range edgeList {
+		edges[matKey{A: edge.from, B: edge.to}] = 1.0
+	}
+
+	graph := NewGraph(edges)
+	t.Logf("✓ Created test graph with %d nodes and %d edges", len(graph.Nodes), len(graph.Edges))
+
+	// Run MH with nil warmZ (cold-start path) and small parameters to keep test fast
+	result, finalZ := ConcurrentMHSearchOverlapping(
+		graph,
+		10,   // numCommunities (small)
+		100,  // itersPerLoop (small)
+		1,    // nLoops (small)
+		0.5,  // alpha
+		5,    // maxCommunitiesPerNode
+		0.01, // epsilon
+		3,    // maxNeighborCommunities
+		nil,  // cold-start: no warm Z (nil)
+	)
+
+	t.Logf("✓ MH completed successfully with cold-start (nil warmZ)")
+
+	// Verify result is non-nil and has entries
+	if result == nil {
+		t.Fatal("Result is nil")
+	}
+
+	if len(result) == 0 {
+		t.Errorf("Result has no entries, expected communities for %d nodes", len(graph.Nodes))
+	} else {
+		t.Logf("✓ Result has %d nodes with community assignments", len(result))
+	}
+
+	// Verify returned final Z is non-nil and has entries
+	if finalZ == nil {
+		t.Fatal("Final Z is nil")
+	}
+
+	if len(finalZ) == 0 {
+		t.Errorf("Final Z has no entries, expected at least some nodes")
+	} else {
+		t.Logf("✓ Final Z has %d node entries", len(finalZ))
+	}
+
+	// Verify nodes that had non-empty communities are represented
+	nodesWithCommunities := 0
+	for _, communities := range finalZ {
+		if !communities.IsEmpty() {
+			nodesWithCommunities++
+		}
+	}
+
+	if nodesWithCommunities == 0 {
+		t.Errorf("No nodes have community assignments in final Z")
+	} else {
+		t.Logf("✓ %d nodes have community assignments in final Z", nodesWithCommunities)
+	}
+
+	t.Logf("✓ mh-warm-start.AC2.2 PASSED: Cold-start (nil warmZ) path works correctly")
+}
