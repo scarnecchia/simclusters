@@ -29,6 +29,8 @@ type SimClusters struct {
 
 	// CheckpointPath is the optional path to save/load checkpoints
 	CheckpointPath string
+
+	communityAssignments ZMatrix
 }
 
 // NewSimClusters creates a new SimClusters instance
@@ -121,7 +123,7 @@ func (sc *SimClusters) ComputeClusters() error {
 
 	// Twitter SimClusters parameters (from KDD 2020 paper)
 
-	influencerCommunities := ConcurrentMHSearchOverlapping(
+	influencerCommunities, finalZ := ConcurrentMHSearchOverlapping(
 		g,
 		15_000,                 // numCommunities
 		200_000,                // iters per loop
@@ -130,6 +132,7 @@ func (sc *SimClusters) ComputeClusters() error {
 		maxCommPerNode,         // max communities per node
 		epsilon,                // random exploration rate
 		maxNeighborCommunities, // cap on neighborhood
+		nil,                    // cold-start: no warm Z
 	)
 
 	// Count unique communities that have at least one member
@@ -143,6 +146,15 @@ func (sc *SimClusters) ComputeClusters() error {
 	slog.Info("Community detection complete",
 		"influencers_assigned", len(influencerCommunities),
 		"unique_communities", len(uniqueCommunities))
+
+	// Store the final Z matrix and save checkpoint
+	sc.communityAssignments = finalZ
+	if sc.CheckpointPath != "" {
+		slog.Info("Saving post-MH checkpoint with community assignments...")
+		if err := sc.SaveCheckpoint(); err != nil {
+			slog.Error("Failed to save post-MH checkpoint", "error", err)
+		}
+	}
 
 	return sc.saveClusteringResults(influencerCommunities)
 }
@@ -175,7 +187,7 @@ func (sc *SimClusters) ComputeClustersFromCheckpoint(checkpointPath string) erro
 
 	g := NewGraph(sc.influencerMatrix)
 
-	influencerCommunities := ConcurrentMHSearchOverlapping(
+	influencerCommunities, finalZ := ConcurrentMHSearchOverlapping(
 		g,
 		15_000,                 // numCommunities
 		200_000,                // iters per loop
@@ -184,6 +196,7 @@ func (sc *SimClusters) ComputeClustersFromCheckpoint(checkpointPath string) erro
 		maxCommPerNode,         // max communities per node
 		epsilon,                // random exploration rate
 		maxNeighborCommunities, // cap on neighborhood
+		nil,                    // cold-start for legacy resume path
 	)
 
 	// Count unique communities that have at least one member
@@ -197,6 +210,15 @@ func (sc *SimClusters) ComputeClustersFromCheckpoint(checkpointPath string) erro
 	slog.Info("Community detection complete",
 		"influencers_assigned", len(influencerCommunities),
 		"unique_communities", len(uniqueCommunities))
+
+	// Store the final Z matrix and save checkpoint
+	sc.communityAssignments = finalZ
+	if sc.CheckpointPath != "" {
+		slog.Info("Saving post-MH checkpoint with community assignments...")
+		if err := sc.SaveCheckpoint(); err != nil {
+			slog.Error("Failed to save post-MH checkpoint", "error", err)
+		}
+	}
 
 	return sc.saveClusteringResults(influencerCommunities)
 }
@@ -214,9 +236,10 @@ func (sc *SimClusters) SaveCheckpoint() error {
 	}
 
 	state := &CheckpointState{
-		Influencers:      influencers,
-		InfluencerMatrix: sc.influencerMatrix,
-		GraphIndex:       sc.graphIndex,
+		Influencers:          influencers,
+		InfluencerMatrix:     sc.influencerMatrix,
+		GraphIndex:           sc.graphIndex,
+		CommunityAssignments: sc.communityAssignments,
 	}
 
 	return SaveCheckpoint(sc.CheckpointPath, state)
@@ -1056,7 +1079,7 @@ func DeterministicSweepOverlapping(
 // ConcurrentMHSearchOverlapping runs the complete overlapping community detection pipeline
 // using Twitter's F(Z) objective function.
 //
-// Returns: map[node_id] -> map[community_id] -> score
+// Returns: (map[node_id] -> map[community_id] -> score, final Z matrix)
 func ConcurrentMHSearchOverlapping(
 	graph *Graph,
 	numCommunities int,
@@ -1066,7 +1089,8 @@ func ConcurrentMHSearchOverlapping(
 	maxCommunitiesPerNode int,
 	epsilon float64,
 	maxNeighborCommunities int,
-) map[int64]map[int]float64 {
+	warmZ ZMatrix,
+) (map[int64]map[int]float64, ZMatrix) {
 	slog.Info("Starting overlapping community detection with F(Z) objective",
 		"nodes", len(graph.Nodes),
 		"edges", len(graph.Edges),
@@ -1075,8 +1099,14 @@ func ConcurrentMHSearchOverlapping(
 		"maxCommPerNode", maxCommunitiesPerNode,
 		"epsilon", epsilon)
 
-	// Initialize Z using neighborhood seeding
-	Z := initializeZNeighborhood(graph, numCommunities)
+	// Initialize Z using warm-start or cold-start (neighborhood seeding)
+	var Z ZMatrix
+	if warmZ != nil {
+		Z = warmZ
+		slog.Info("Using warm-start Z matrix", "entries", len(Z))
+	} else {
+		Z = initializeZNeighborhood(graph, numCommunities)
+	}
 
 	// Compute initial F(Z) - disabled for performance
 	initialScore := -1.0
@@ -1181,7 +1211,7 @@ func ConcurrentMHSearchOverlapping(
 		"missing_communities", missingCommunities,
 		"avg_communities_per_node", avgCommPerNode)
 
-	return result
+	return result, curZ
 }
 
 func topNInterests(raw map[int]float64, n int) map[int]float64 {

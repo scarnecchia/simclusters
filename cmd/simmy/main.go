@@ -795,7 +795,6 @@ func runExportCSV(ctx context.Context, cmd *cli.Command) error {
 	return nil
 }
 
-
 func runClusterPosts(ctx context.Context, cmd *cli.Command) error {
 	// Parse cluster ID from positional argument
 	args := cmd.Args().Slice()

@@ -9,10 +9,10 @@ type Edge struct {
 
 // User represents a user in the system with their following pattern
 type User struct {
-	ID            int64
-	FollowerCount int32   // Number of followers (deprecated, use FollowerWeight)
+	ID             int64
+	FollowerCount  int32   // Number of followers (deprecated, use FollowerWeight)
 	FollowerWeight float64 // Total incoming interaction weight (for influencer detection)
-	IsInfluencer  bool    // Whether this user is an influencer
+	IsInfluencer   bool    // Whether this user is an influencer
 }
 
 // Cluster represents a community/cluster of similar users

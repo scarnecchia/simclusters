@@ -11,11 +11,11 @@ type GraphIndex struct {
 	mu sync.RWMutex
 
 	// Forward index: follower -> weighted set of users they follow (userID -> weight)
-	Following smap.Map[int64, map[int64]float64]
+	Following      smap.Map[int64, map[int64]float64]
 	followingLocks []sync.Mutex
 
 	// Inverted index: followed (influencer) -> weighted set of followers (userID -> weight)
-	Followers    smap.Map[int64, map[int64]float64]
+	Followers      smap.Map[int64, map[int64]float64]
 	followersLocks []sync.Mutex
 
 	// User metadata
@@ -120,19 +120,19 @@ func (gi *GraphIndex) AddEdgesBatch(edges []Edge) {
 	for _, e := range edges {
 		if _, exists := gi.Users[e.From]; !exists {
 			gi.Users[e.From] = &User{
-				ID:            e.From,
-				FollowerCount: 0,
+				ID:             e.From,
+				FollowerCount:  0,
 				FollowerWeight: 0,
-				IsInfluencer:  false,
+				IsInfluencer:   false,
 			}
 		}
 
 		if touser, exists := gi.Users[e.To]; !exists {
 			gi.Users[e.To] = &User{
-				ID:            e.To,
-				FollowerCount: 1,
+				ID:             e.To,
+				FollowerCount:  1,
 				FollowerWeight: e.Weight,
-				IsInfluencer:  false,
+				IsInfluencer:   false,
 			}
 		} else {
 			touser.FollowerCount++
@@ -184,19 +184,19 @@ func (gi *GraphIndex) AddEdges(edges []Edge) {
 	for _, e := range edges {
 		if _, exists := gi.Users[e.From]; !exists {
 			gi.Users[e.From] = &User{
-				ID:            e.From,
-				FollowerCount: 0,
+				ID:             e.From,
+				FollowerCount:  0,
 				FollowerWeight: 0,
-				IsInfluencer:  false,
+				IsInfluencer:   false,
 			}
 		}
 
 		if touser, exists := gi.Users[e.To]; !exists {
 			gi.Users[e.To] = &User{
-				ID:            e.To,
-				FollowerCount: 1,
+				ID:             e.To,
+				FollowerCount:  1,
 				FollowerWeight: e.Weight,
-				IsInfluencer:  false,
+				IsInfluencer:   false,
 			}
 		} else {
 			touser.FollowerCount++
