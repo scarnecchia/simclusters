@@ -1,0 +1,17 @@
+# Compiled binaries
+simmy
+simmy-linux-amd64
+
+# Go build artifacts
+*.o
+*.a
+*.so
+.DS_Store
+*.exe
+*.exe~
+*.dll
+*.so
+*.dylib
+
+# Test binaries, build files
+*.test

@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"strings"
 	"testing"
 
 	"github.com/urfave/cli/v3"
@@ -10,6 +11,7 @@ import (
 
 // TestColdStartAndDeltaThresholdMutuallyExclusive verifies that using both
 // --cold-start and --delta-threshold flags returns an error about mutual exclusion.
+// This test uses the actual production parseClusteringFlags function.
 func TestColdStartAndDeltaThresholdMutuallyExclusive(t *testing.T) {
 	cmd := &cli.Command{
 		Name:  "run",
@@ -26,11 +28,8 @@ func TestColdStartAndDeltaThresholdMutuallyExclusive(t *testing.T) {
 			},
 		},
 		Action: func(ctx context.Context, cmd *cli.Command) error {
-			coldStart := cmd.Bool("cold-start")
-			if coldStart && cmd.IsSet("delta-threshold") {
-				return fmt.Errorf("--cold-start and --delta-threshold are mutually exclusive")
-			}
-			return nil
+			_, err := parseClusteringFlags(cmd)
+			return err
 		},
 	}
 
@@ -44,16 +43,13 @@ func TestColdStartAndDeltaThresholdMutuallyExclusive(t *testing.T) {
 	}
 
 	// Check error contains "mutually exclusive"
-	if errStr := err.Error(); errStr == "" {
-		t.Fatal("error message is empty")
-	}
-	if errStr := err.Error(); errStr != "--cold-start and --delta-threshold are mutually exclusive" {
-		t.Fatalf("expected error about mutual exclusion, got: %v", errStr)
+	if !strings.Contains(err.Error(), "mutually exclusive") {
+		t.Fatalf("expected error about mutual exclusion, got: %v", err)
 	}
 }
 
 // TestDeltaThresholdDefault verifies that --delta-threshold defaults to 0.3
-// when not explicitly provided.
+// when not explicitly provided. This test uses the actual production parseClusteringFlags function.
 func TestDeltaThresholdDefault(t *testing.T) {
 	cmd := &cli.Command{
 		Name:  "run",
@@ -66,9 +62,12 @@ func TestDeltaThresholdDefault(t *testing.T) {
 			},
 		},
 		Action: func(ctx context.Context, cmd *cli.Command) error {
-			val := cmd.Float64("delta-threshold")
-			if val != 0.3 {
-				return fmt.Errorf("expected delta-threshold to be 0.3, got %v", val)
+			flags, err := parseClusteringFlags(cmd)
+			if err != nil {
+				return err
+			}
+			if flags.deltaThreshold != 0.3 {
+				return fmt.Errorf("expected delta-threshold to be 0.3, got %v", flags.deltaThreshold)
 			}
 			return nil
 		},
@@ -85,7 +84,7 @@ func TestDeltaThresholdDefault(t *testing.T) {
 }
 
 // TestColdStartFlagRecognized verifies that the --cold-start flag is recognized
-// and properly parsed.
+// and properly parsed. This test uses the actual production parseClusteringFlags function.
 func TestColdStartFlagRecognized(t *testing.T) {
 	cmd := &cli.Command{
 		Name:  "run",
@@ -95,10 +94,18 @@ func TestColdStartFlagRecognized(t *testing.T) {
 				Name:  "cold-start",
 				Usage: "Force random Z initialisation even when checkpoint contains Z matrix",
 			},
+			&cli.Float64Flag{
+				Name:  "delta-threshold",
+				Usage: "Cosine distance threshold for delta-screening (0.0=reset all, 1.0=keep all)",
+				Value: 0.3,
+			},
 		},
 		Action: func(ctx context.Context, cmd *cli.Command) error {
-			val := cmd.Bool("cold-start")
-			if !val {
+			flags, err := parseClusteringFlags(cmd)
+			if err != nil {
+				return err
+			}
+			if !flags.coldStart {
 				return fmt.Errorf("expected cold-start flag to be true")
 			}
 			return nil

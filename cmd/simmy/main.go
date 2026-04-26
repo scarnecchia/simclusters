@@ -236,6 +236,22 @@ func loadEdgesFromFile(simc *simclusters.SimClusters, fn string, minWeight float
 	return loaded, pruned, nil
 }
 
+type clusteringFlags struct {
+	coldStart      bool
+	deltaThreshold float64
+}
+
+func parseClusteringFlags(cmd *cli.Command) (clusteringFlags, error) {
+	coldStart := cmd.Bool("cold-start")
+	deltaThreshold := cmd.Float64("delta-threshold")
+
+	if coldStart && cmd.IsSet("delta-threshold") {
+		return clusteringFlags{}, fmt.Errorf("--cold-start and --delta-threshold are mutually exclusive")
+	}
+
+	return clusteringFlags{coldStart: coldStart, deltaThreshold: deltaThreshold}, nil
+}
+
 func loadEdgeFiles(simc *simclusters.SimClusters, files []string, minEdgeWeight float64) error {
 	bar := progressbar.Default(int64(len(files)))
 	var totalLoaded, totalPruned int64
@@ -280,13 +296,14 @@ func runClustering(ctx context.Context, cmd *cli.Command) error {
 
 	checkpointPath := cmd.String("checkpoint")
 	fromCheckpoint := cmd.String("from-checkpoint")
-	coldStart := cmd.Bool("cold-start")
-	deltaThreshold := cmd.Float64("delta-threshold")
 
-	// Mutual exclusion check
-	if coldStart && cmd.IsSet("delta-threshold") {
-		return fmt.Errorf("--cold-start and --delta-threshold are mutually exclusive")
+	// Parse and validate clustering flags
+	flags, err := parseClusteringFlags(cmd)
+	if err != nil {
+		return err
 	}
+	coldStart := flags.coldStart
+	deltaThreshold := flags.deltaThreshold
 
 	// Set checkpoint path if provided
 	if checkpointPath != "" {
